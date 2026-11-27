@@ -27,7 +27,7 @@ const TRACER_BLOCKED_VALUE: &str = "tracer_blocked_value";
 /// TODO: The source of truth is the Go agent's `KindsComputed`; this list is hand-copied here
 /// and in other Rust repos. Refactor so they stay in sync with the Go agent instead of each
 /// keeping its own copy.
-const STATS_ELIGIBLE_SPAN_KINDS: &[&str] = &["client", "consumer", "producer", "server"];
+pub(crate) const STATS_ELIGIBLE_SPAN_KINDS: &[&str] = &["client", "consumer", "producer", "server"];
 
 /// Default peer tag keys for stats aggregation, matching the Go agent's `basePeerTags`
 /// derived from pkg/trace/semantics/mappings.json via its peer tag concepts, sorted.
@@ -41,7 +41,7 @@ const STATS_ELIGIBLE_SPAN_KINDS: &[&str] = &["client", "consumer", "producer", "
 /// TODO: The source of truth is the Go agent's `basePeerTags` (derived from
 /// pkg/trace/semantics/mappings.json); this list is hand-copied. serverless-components derives
 /// the same keys in `datadog-trace-agent::peer_tags::peer_tag_keys`: share that instead.
-const DEFAULT_PEER_TAG_KEYS: &[&str] = &[
+pub(crate) const DEFAULT_PEER_TAG_KEYS: &[&str] = &[
     "_dd.base_service",
     "active_record.db.vendor",
     "amqp.destination",
