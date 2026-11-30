@@ -34,7 +34,7 @@ use crate::{
     tags::{self, provider},
     traces::{
         INVOCATION_SPAN_RESOURCE,
-        passthrough::Passthrough,
+        passthrough::{FLAG_CONFIG_PATH, Passthrough},
         proxy_aggregator::{self, ProxyRequest},
         span_dedup::DedupKey,
         span_dedup_service::DedupHandle,
@@ -525,7 +525,9 @@ impl TraceAgent {
             .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
-        let info_router = Router::new().route(INFO_ENDPOINT_PATH, any(Self::info));
+        let has_passthrough = self.passthrough.is_some();
+        let info_router =
+            Router::new().route(INFO_ENDPOINT_PATH, any(move || Self::info(has_passthrough)));
 
         let mut router = Router::new()
             .merge(trace_router)
@@ -725,26 +727,31 @@ impl TraceAgent {
     }
 
     #[allow(clippy::unused_async)]
-    async fn info() -> Response {
+    async fn info(has_passthrough: bool) -> Response {
+        let mut endpoints = vec![
+            V4_TRACE_ENDPOINT_PATH,
+            V5_TRACE_ENDPOINT_PATH,
+            STATS_ENDPOINT_PATH,
+            DSM_AGENT_PATH,
+            PROFILING_ENDPOINT_PATH,
+            INFO_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            EVP_PROXY_V2_BASE_PATH,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+            V1_DEBUGGER_ENDPOINT_PATH,
+            V2_DEBUGGER_ENDPOINT_PATH,
+            DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
+        ];
+        // Only advertised when the route is registered, so tracers and wrappers can detect it.
+        if has_passthrough {
+            endpoints.push(FLAG_CONFIG_PATH);
+        }
         let response_json = json!(
             {
-                "endpoints": [
-                    V4_TRACE_ENDPOINT_PATH,
-                    V5_TRACE_ENDPOINT_PATH,
-                    STATS_ENDPOINT_PATH,
-                    DSM_AGENT_PATH,
-                    PROFILING_ENDPOINT_PATH,
-                    INFO_ENDPOINT_PATH,
-                    LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
-                    LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
-                    LLM_OBS_SPANS_ENDPOINT_PATH,
-                    EVP_PROXY_V2_BASE_PATH,
-                    FFE_FLAG_EVALUATION_ENDPOINT_PATH,
-                    FFE_EXPOSURES_ENDPOINT_PATH,
-                    V1_DEBUGGER_ENDPOINT_PATH,
-                    V2_DEBUGGER_ENDPOINT_PATH,
-                    DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
-                ],
+                "endpoints": endpoints,
                 // The proxy flusher keeps these two headers. Agentless flag discovery needs
                 // both listed before it uses the local route.
                 "evp_proxy_allowed_headers": ["DD-EVP-ORIGIN", "DD-EVP-ORIGIN-VERSION"],
@@ -1399,7 +1406,7 @@ mod tests {
     /// slash; agentless flag discovery needs both identity headers.
     #[tokio::test]
     async fn info_advertises_evp_proxy_for_feature_flags() {
-        let response = TraceAgent::info().await;
+        let response = TraceAgent::info(false).await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("info body");
@@ -1437,6 +1444,52 @@ mod tests {
                 "missing {header} in {headers:?}"
             );
         }
+    }
+
+    /// Wrappers and tracers detect the flag config route in `/info`, so it is listed
+    /// only when the pass-through route is registered.
+    #[tokio::test]
+    async fn info_lists_flag_config_route_only_with_passthrough() {
+        async fn info_endpoints(agent: TraceAgent) -> Vec<String> {
+            let response = agent
+                .make_router()
+                .expect("make_router")
+                .oneshot(
+                    Request::builder()
+                        .uri("/info")
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("info body");
+            let info: serde_json::Value = serde_json::from_slice(&body).expect("info json");
+            info["endpoints"]
+                .as_array()
+                .expect("endpoints")
+                .iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        }
+
+        // Literal, not the production constant, so a typo fails here.
+        let path = "/api/v2/feature-flagging/config/rules-based/server";
+        assert!(
+            !info_endpoints(build_test_agent())
+                .await
+                .contains(&path.to_string())
+        );
+
+        let config = config::Config::default();
+        let passthrough = Passthrough::new(
+            &config,
+            Arc::new(dogstatsd::api_key::ApiKeyFactory::new("test-key")),
+            reqwest::Client::new(),
+        );
+        let agent = build_test_agent().with_passthrough(passthrough);
+        assert!(info_endpoints(agent).await.contains(&path.to_string()));
     }
 
     /// EVP paths without a route return 404 and are not buffered.
