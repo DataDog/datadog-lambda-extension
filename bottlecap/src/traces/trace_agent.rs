@@ -5,6 +5,7 @@ use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::{any, post},
 };
@@ -72,17 +73,6 @@ const LLM_OBS_SPANS_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/llmobs";
 const EVP_PROXY_V2_BASE_PATH: &str = "/evp_proxy/v2/";
 const FFE_FLAG_EVALUATION_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/flagevaluation";
 const FFE_EXPOSURES_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/exposures";
-/// Headers the EVP proxy forwards, the same list as the Datadog Agent's EVP proxy.
-/// Any other header a client sends is dropped.
-const EVP_PROXY_ALLOWED_HEADERS: [&str; 7] = [
-    "Content-Type",
-    "Accept-Encoding",
-    "Content-Encoding",
-    "User-Agent",
-    "DD-CI-PROVIDER-NAME",
-    "DD-EVP-ORIGIN",
-    "DD-EVP-ORIGIN-VERSION",
-];
 const INFO_ENDPOINT_PATH: &str = "/info";
 const V1_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v1/input";
 const V2_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v2/input";
@@ -108,6 +98,17 @@ pub const TRACE_REQUEST_BODY_LIMIT: usize = 50 * 1024 * 1024;
 pub const DEFAULT_REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// Tracers send EVP batches of about 5 MiB at most; the Agent's EVP proxy accepts 10 MiB.
 const EVP_PROXY_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+/// Headers the EVP proxy forwards, the same list as the Datadog Agent's EVP proxy.
+/// Any other header a client sends is dropped.
+const EVP_PROXY_ALLOWED_HEADERS: [&str; 7] = [
+    "Content-Type",
+    "Accept-Encoding",
+    "Content-Encoding",
+    "User-Agent",
+    "DD-CI-PROVIDER-NAME",
+    "DD-EVP-ORIGIN",
+    "DD-EVP-ORIGIN-VERSION",
+];
 pub const MAX_CONTENT_LENGTH: usize = 50 * 1024 * 1024;
 const LAMBDA_LOAD_SPAN: &str = "aws.lambda.load";
 
@@ -533,6 +534,8 @@ impl TraceAgent {
                 post(Self::ffe_flag_evaluation_proxy),
             )
             .route(FFE_EXPOSURES_ENDPOINT_PATH, post(Self::ffe_exposures_proxy))
+            // Inside the body limit, so that layer still sees `Content-Length`.
+            .layer(middleware::map_request(keep_evp_allowed_headers))
             .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
@@ -632,7 +635,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_evp_proxy(
+        Self::handle_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -647,7 +650,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_evp_proxy(
+        Self::handle_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -659,7 +662,7 @@ impl TraceAgent {
     }
 
     async fn llm_obs_spans_proxy(State(state): State<ProxyState>, request: Request) -> Response {
-        Self::handle_evp_proxy(
+        Self::handle_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -674,7 +677,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_evp_proxy(
+        Self::handle_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -686,7 +689,7 @@ impl TraceAgent {
     }
 
     async fn ffe_exposures_proxy(State(state): State<ProxyState>, request: Request) -> Response {
-        Self::handle_evp_proxy(
+        Self::handle_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -987,37 +990,6 @@ impl TraceAgent {
         success_response("Successfully buffered traces to be aggregated.")
     }
 
-    /// Like [`Self::handle_proxy`], but keeps only [`EVP_PROXY_ALLOWED_HEADERS`].
-    async fn handle_evp_proxy(
-        config: Arc<config::Config>,
-        proxy_aggregator: Arc<Mutex<proxy_aggregator::Aggregator>>,
-        request: Request,
-        backend_domain: &str,
-        backend_path: &str,
-        context: &str,
-    ) -> Response {
-        let (mut parts, body) = request.into_parts();
-        parts.headers = parts
-            .headers
-            .iter()
-            .filter(|(name, _)| {
-                EVP_PROXY_ALLOWED_HEADERS
-                    .iter()
-                    .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
-            })
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        Self::handle_proxy(
-            config,
-            proxy_aggregator,
-            Request::from_parts(parts, body),
-            backend_domain,
-            backend_path,
-            context,
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn handle_proxy(
         config: Arc<config::Config>,
@@ -1071,6 +1043,21 @@ impl TraceAgent {
     pub fn ingest_barrier(&self) -> IngestBarrier {
         self.ingest_barrier.clone()
     }
+}
+
+/// Drops every header not in [`EVP_PROXY_ALLOWED_HEADERS`].
+async fn keep_evp_allowed_headers(mut request: Request) -> Request {
+    let headers = request.headers_mut();
+    *headers = headers
+        .iter()
+        .filter(|(name, _)| {
+            EVP_PROXY_ALLOWED_HEADERS
+                .iter()
+                .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    request
 }
 
 fn handle_reparenting(reparenting_info: &mut VecDeque<ReparentingInfo>, span: &mut pb::Span) {
