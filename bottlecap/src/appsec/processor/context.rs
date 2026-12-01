@@ -778,8 +778,8 @@ fn read_multipart_fields(
             let field = match multipart.next_field().await {
                 Ok(Some(field)) => field,
                 Ok(None) => break,
-                Err(e) => {
-                    warn!("aap: failed to read multipart body entry: {e}");
+                Err(_) => {
+                    warn!("aap: failed to read multipart body entry");
                     break;
                 }
             };
@@ -790,7 +790,7 @@ fn read_multipart_fields(
             match field.bytes().await {
                 Ok(data) => fields.push((name, mime, data)),
                 Err(e) => {
-                    warn!("aap: failed to read multipart body entry {name}: {e}");
+                    warn!("aap: failed to read multipart body entry");
                     if matches!(e, multer::Error::IncompleteFieldData { .. })
                         && let Some(data) = truncated_field_data(&raw, boundary)
                     {
