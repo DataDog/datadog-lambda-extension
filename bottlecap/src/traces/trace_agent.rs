@@ -72,6 +72,17 @@ const LLM_OBS_SPANS_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/llmobs";
 const EVP_PROXY_V2_BASE_PATH: &str = "/evp_proxy/v2/";
 const FFE_FLAG_EVALUATION_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/flagevaluation";
 const FFE_EXPOSURES_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/exposures";
+/// Headers the EVP proxy forwards, the same list as the Datadog Agent's EVP proxy.
+/// Any other header a client sends is dropped.
+const EVP_PROXY_ALLOWED_HEADERS: [&str; 7] = [
+    "Content-Type",
+    "Accept-Encoding",
+    "Content-Encoding",
+    "User-Agent",
+    "DD-CI-PROVIDER-NAME",
+    "DD-EVP-ORIGIN",
+    "DD-EVP-ORIGIN-VERSION",
+];
 const INFO_ENDPOINT_PATH: &str = "/info";
 const V1_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v1/input";
 const V2_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v2/input";
@@ -621,7 +632,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_proxy(
+        Self::handle_evp_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -636,7 +647,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_proxy(
+        Self::handle_evp_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -648,7 +659,7 @@ impl TraceAgent {
     }
 
     async fn llm_obs_spans_proxy(State(state): State<ProxyState>, request: Request) -> Response {
-        Self::handle_proxy(
+        Self::handle_evp_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -663,7 +674,7 @@ impl TraceAgent {
         State(state): State<ProxyState>,
         request: Request,
     ) -> Response {
-        Self::handle_proxy(
+        Self::handle_evp_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -675,7 +686,7 @@ impl TraceAgent {
     }
 
     async fn ffe_exposures_proxy(State(state): State<ProxyState>, request: Request) -> Response {
-        Self::handle_proxy(
+        Self::handle_evp_proxy(
             state.config,
             state.proxy_aggregator,
             request,
@@ -745,9 +756,9 @@ impl TraceAgent {
                     V2_DEBUGGER_ENDPOINT_PATH,
                     DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
                 ],
-                // The proxy flusher keeps these two headers. Agentless flag discovery needs
-                // both listed before it uses the local route.
-                "evp_proxy_allowed_headers": ["DD-EVP-ORIGIN", "DD-EVP-ORIGIN-VERSION"],
+                // Agentless flag discovery needs both origin headers listed before it
+                // uses the local route.
+                "evp_proxy_allowed_headers": EVP_PROXY_ALLOWED_HEADERS,
                 "client_drop_p0s": false,
             }
         );
@@ -974,6 +985,37 @@ impl TraceAgent {
         );
 
         success_response("Successfully buffered traces to be aggregated.")
+    }
+
+    /// Like [`Self::handle_proxy`], but keeps only [`EVP_PROXY_ALLOWED_HEADERS`].
+    async fn handle_evp_proxy(
+        config: Arc<config::Config>,
+        proxy_aggregator: Arc<Mutex<proxy_aggregator::Aggregator>>,
+        request: Request,
+        backend_domain: &str,
+        backend_path: &str,
+        context: &str,
+    ) -> Response {
+        let (mut parts, body) = request.into_parts();
+        parts.headers = parts
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                EVP_PROXY_ALLOWED_HEADERS
+                    .iter()
+                    .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Self::handle_proxy(
+            config,
+            proxy_aggregator,
+            Request::from_parts(parts, body),
+            backend_domain,
+            backend_path,
+            context,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1496,6 +1538,50 @@ mod tests {
                 assert_eq!(response.status(), expected, "{path} with {size} bytes");
                 let queued = agent.proxy_aggregator.lock().await.get_batch().len();
                 assert_eq!(queued, usize::from(expected == StatusCode::OK), "{path}");
+            }
+        }
+    }
+
+    /// EVP routes queue only the Agent's allowed headers, so credentials or other
+    /// headers a client sends never reach the intake.
+    #[tokio::test]
+    async fn evp_proxy_routes_forward_only_allowed_headers() {
+        for path in [
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+        ] {
+            let agent = build_test_agent();
+            let router = agent.make_router().expect("make_router");
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Content-Type", "application/json")
+                        .header("Content-Encoding", "gzip")
+                        .header("DD-EVP-ORIGIN", "dd-trace-py")
+                        .header("DD-EVP-ORIGIN-VERSION", "4.17.0")
+                        .header("Authorization", "Bearer secret")
+                        .header("Cookie", "session=secret")
+                        .header("X-Custom", "value")
+                        .body(Body::from("{}"))
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+
+            let batch = agent.proxy_aggregator.lock().await.get_batch();
+            let headers = &batch[0].headers;
+            assert_eq!(headers["content-type"], "application/json", "{path}");
+            assert_eq!(headers["content-encoding"], "gzip", "{path}");
+            assert_eq!(headers["dd-evp-origin"], "dd-trace-py", "{path}");
+            assert_eq!(headers["dd-evp-origin-version"], "4.17.0", "{path}");
+            for dropped in ["authorization", "cookie", "x-custom"] {
+                assert!(!headers.contains_key(dropped), "{path} kept {dropped}");
             }
         }
     }
