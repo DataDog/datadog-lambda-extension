@@ -4,7 +4,7 @@
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, post},
 };
@@ -97,6 +97,9 @@ pub const TRACE_REQUEST_BODY_LIMIT: usize = 50 * 1024 * 1024;
 pub const DEFAULT_REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// Tracers send EVP batches of about 5 MiB at most; the Agent's EVP proxy accepts 10 MiB.
 const EVP_PROXY_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+/// Seconds a tracer waits before retrying when the proxy queue is full. Tracers
+/// read it from `x-ratelimit-reset` on a 429.
+const PROXY_QUEUE_FULL_RETRY_SECONDS: &str = "1";
 pub const MAX_CONTENT_LENGTH: usize = 50 * 1024 * 1024;
 const LAMBDA_LOAD_SPAN: &str = "aws.lambda.load";
 
@@ -1003,8 +1006,17 @@ impl TraceAgent {
             target_url,
         };
 
-        let mut proxy_aggregator = proxy_aggregator.lock().await;
-        proxy_aggregator.add(proxy_request);
+        if let Err(e) = proxy_aggregator.lock().await.add(proxy_request) {
+            let mut response = warn_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("TRACE_AGENT | Dropped request for {context}: {e}"),
+            );
+            response.headers_mut().insert(
+                "x-ratelimit-reset",
+                HeaderValue::from_static(PROXY_QUEUE_FULL_RETRY_SECONDS),
+            );
+            return response;
+        }
 
         (
             StatusCode::OK,
@@ -1437,6 +1449,40 @@ mod tests {
                 "missing {header} in {headers:?}"
             );
         }
+    }
+
+    /// A request that would push the proxy queue past its byte cap gets 429 and is
+    /// not queued, so the tracer can retry it later.
+    #[tokio::test]
+    async fn proxy_routes_reject_requests_when_the_queue_is_full() {
+        let agent = build_test_agent();
+        *agent.proxy_aggregator.lock().await = proxy_aggregator::Aggregator::with_max_bytes(4);
+        let router = agent.make_router().expect("make_router");
+        for expected in [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(FFE_EXPOSURES_ENDPOINT_PATH)
+                        .body(Body::from("{}"))
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(
+                    response.headers()["x-ratelimit-reset"],
+                    PROXY_QUEUE_FULL_RETRY_SECONDS
+                );
+            }
+        }
+        assert_eq!(agent.proxy_aggregator.lock().await.get_batch().len(), 2);
     }
 
     /// EVP paths without a route return 404 and are not buffered.
