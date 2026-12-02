@@ -26,8 +26,120 @@ use std::time::Duration;
 use tokio_rustls::TlsConnector;
 use tracing::debug;
 
-type InnerClient =
-    GenericHttpClient<hyper_http_proxy::ProxyConnector<libdd_common::connector::Connector>>;
+type InnerClient = GenericHttpClient<
+    TunnelConnector<hyper_http_proxy::ProxyConnector<libdd_common::connector::Connector>>,
+>;
+
+/// Keeps the request line inside a CONNECT tunnel in origin-form (`POST /path`).
+///
+/// `hyper-http-proxy` reports every stream it hands back as "proxied", including a
+/// TLS stream that already sits inside a CONNECT tunnel. `hyper-util` reacts to that
+/// flag by writing the request target in absolute-form (`POST https://host/path`),
+/// which is meant for talking to a proxy, not for an established tunnel. TLS-inspecting
+/// proxies that enforce policy after CONNECT can reject the absolute-form line (HTTP 403).
+///
+/// This wrapper clears the "proxied" flag for `https` destinations. That is only correct
+/// while the proxy uses `Intercept::Https`, under which every `https` destination is
+/// tunnelled. Plain `http` destinations are unchanged.
+#[derive(Clone, Debug)]
+struct TunnelConnector<C> {
+    inner: C,
+}
+
+impl<C> tower_service::Service<http::Uri> for TunnelConnector<C>
+where
+    C: tower_service::Service<http::Uri>,
+    C::Future: Send + 'static,
+{
+    type Response = TunnelStream<C::Response>;
+    type Error = C::Error;
+    type Future = std::pin::Pin<
+        Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: http::Uri) -> Self::Future {
+        let tunnelled = dst.scheme() == Some(&http::uri::Scheme::HTTPS);
+        let connecting = self.inner.call(dst);
+        Box::pin(async move {
+            connecting
+                .await
+                .map(|inner| TunnelStream { inner, tunnelled })
+        })
+    }
+}
+
+/// A connection whose metadata says "not proxied" when it is a CONNECT tunnel.
+#[derive(Debug)]
+struct TunnelStream<S> {
+    inner: S,
+    tunnelled: bool,
+}
+
+impl<S: hyper::rt::Read + Unpin> hyper::rt::Read for TunnelStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: hyper::rt::Write + Unpin> hyper::rt::Write for TunnelStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl<S: hyper_util::client::legacy::connect::Connection>
+    hyper_util::client::legacy::connect::Connection for TunnelStream<S>
+{
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        let connected = self.inner.connected();
+        if self.tunnelled {
+            connected.proxy(false)
+        } else {
+            connected
+        }
+    }
+}
 
 /// HTTP client used by trace and stats flushers.
 ///
@@ -288,6 +400,8 @@ fn create_client_with_public_roots(
     };
 
     if let Some(proxy) = proxy_https {
+        // `TunnelConnector` assumes every `https` destination is tunnelled with CONNECT, which
+        // holds for `Intercept::Https`. Revisit it if this intercept mode changes.
         let proxy =
             hyper_http_proxy::Proxy::new(hyper_http_proxy::Intercept::Https, proxy.parse()?);
         let mut proxy_connector = hyper_http_proxy::ProxyConnector::from_proxy(connector, proxy)?;
@@ -304,7 +418,9 @@ fn create_client_with_public_roots(
         // connection, matching the pattern used in libdatadog's new_client_periodic().
         let client = http_common::client_builder()
             .pool_max_idle_per_host(0)
-            .build(proxy_connector);
+            .build(TunnelConnector {
+                inner: proxy_connector,
+            });
         debug!(
             "HTTP_CLIENT | Proxy connector created with proxy: {:?}",
             proxy_https
@@ -317,15 +433,17 @@ fn create_client_with_public_roots(
         Ok(HttpClient::new(
             http_common::client_builder()
                 .pool_max_idle_per_host(0)
-                .build(proxy_connector),
+                .build(TunnelConnector {
+                    inner: proxy_connector,
+                }),
         ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! SLES-3105: `DD_TLS_CERT_FILE` must be honoured for the TLS handshake that
-    //! happens *inside* the CONNECT tunnel, not just for the connection to the proxy.
+    //! `DD_TLS_CERT_FILE` must be honoured for the TLS handshake that happens
+    //! *inside* the CONNECT tunnel, not just for the connection to the proxy.
     //!
     //! Topology under test (all on loopback):
     //!   client --HTTP--> CONNECT proxy --TCP--> TLS server (leaf signed by a private CA)
@@ -624,7 +742,7 @@ QUI=
         assert_eq!(connects.load(Ordering::SeqCst), 1);
     }
 
-    /// Control (the customer's "direct HTTPS + trusted CA" row): already worked, must keep working.
+    /// Control: direct HTTPS (no proxy) with a trusted CA already worked and must keep working.
     #[tokio::test]
     async fn direct_connection_trusts_tls_cert_file_ca() {
         let hits = Arc::new(AtomicUsize::new(0));
