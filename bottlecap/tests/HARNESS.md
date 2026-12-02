@@ -25,6 +25,7 @@ a test whose expected behavior is a design choice, not a plain bug.
 | `tests/common/telemetry_events.rs` | Telemetry API records as `Value`, thin wrappers over `tests/fixtures/telemetry.rs`. |
 | `tests/fixtures/` | The shared corpus for benches and these tests (see its `README.md`). Each test crate declares `mod fixtures;`. |
 | `tests/lifecycle_contract_test.rs` | Shutdown and `/next` contracts. |
+| `tests/enhanced_metrics_contract_test.rs` | Which enhanced metrics reach the intake, for example the OOM metric for an invocation at the memory limit. |
 | `tests/fault_injection_test.rs` | Intake faults: a 503 storm, an oversized trace, a response cut off mid-body. |
 | `tests/config_robustness_test.rs` | Wrong-typed config values. |
 | `tests/port_conflict_test.rs` | Another process holds port 8124 or 8126. |
@@ -163,7 +164,8 @@ while the `http://` intake URLs bypass it). Managed Instance mode adds
 
 ```sh
 cd bottlecap
-cargo nextest run --test lifecycle_contract_test --test fault_injection_test \
+cargo nextest run --test lifecycle_contract_test --test enhanced_metrics_contract_test \
+    --test fault_injection_test \
     --test config_robustness_test --test port_conflict_test \
     --test proxy_tls_test                                              # CI set, ignored skipped
 cargo nextest run --test fault_injection_test --run-ignored only          # not-yet-fixed tests (none yet)
