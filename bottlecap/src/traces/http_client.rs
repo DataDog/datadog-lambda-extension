@@ -42,7 +42,7 @@ type InnerClient = GenericHttpClient<
 /// while the proxy uses `Intercept::Https`, under which every `https` destination is
 /// tunnelled. Plain `http` destinations are unchanged.
 #[derive(Clone, Debug)]
-pub struct TunnelConnector<C> {
+struct TunnelConnector<C> {
     inner: C,
 }
 
@@ -77,7 +77,7 @@ where
 
 /// A connection whose metadata says "not proxied" when it is a CONNECT tunnel.
 #[derive(Debug)]
-pub struct TunnelStream<S> {
+struct TunnelStream<S> {
     inner: S,
     tunnelled: bool,
 }
