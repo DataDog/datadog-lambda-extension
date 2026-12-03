@@ -20,7 +20,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tonic_types::Status as ProtoStatus;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::{
     config::Config,
@@ -460,11 +460,24 @@ impl Agent {
             body,
             target_url: format!("{intake_url}{OTLP_METRICS_PATH}"),
         };
-        metrics_proxy
+        if let Err(e) = metrics_proxy
             .proxy_aggregator
             .lock()
             .await
-            .add(proxy_request);
+            .add(proxy_request)
+        {
+            warn!("OTLP HTTP | Dropped metrics: {e}");
+            // OTLP exporters retry a 429 after its Retry-After.
+            let mut response = Self::otlp_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Dropped metrics: {e}"),
+                encoding,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return response;
+        }
         debug!("OTLP HTTP | Queued metrics for the OTLP intake");
 
         // An empty trace export response encodes the same as an empty metrics one.
