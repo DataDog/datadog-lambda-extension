@@ -157,7 +157,19 @@ pub struct ContextBuffer {
     universal_instrumentation_end_events_with_id:
         HashMap<String, UniversalInstrumentationDataWithRequestId>,
     pub sorted_reparenting_info: VecDeque<ReparentingInfo>,
+    /// Start times from `PlatformStart` events that were processed before the
+    /// `Invoke` event of the same request, so there was no `Context` to put them in yet.
+    ///
+    /// `PlatformStart` (telemetry listener) and `Invoke` (main loop) are independent
+    /// feeds, so either can reach the processor first. When `PlatformStart` is first,
+    /// the start time is kept here and applied by `start_context`.
+    ///
+    /// Bounded by `MAX_PENDING_START_TIMES`; the oldest entry is evicted when full.
+    pending_start_times: VecDeque<(String, i64)>,
 }
+
+/// Maximum number of `PlatformStart` start times kept while waiting for their `Invoke` event.
+const MAX_PENDING_START_TIMES: usize = 500;
 
 struct UniversalInstrumentationData {
     headers: HashMap<String, String>,
@@ -193,6 +205,7 @@ impl ContextBuffer {
             universal_instrumentation_start_events_with_id: HashMap::with_capacity(capacity),
             universal_instrumentation_end_events_with_id: HashMap::with_capacity(capacity),
             sorted_reparenting_info: VecDeque::with_capacity(capacity),
+            pending_start_times: VecDeque::new(),
         }
     }
 
@@ -455,7 +468,54 @@ impl ContextBuffer {
             .meta
             .insert("request_id".to_string(), request_id.to_string());
 
+        // `PlatformStart` may have been processed before this `Invoke` event.
+        // If so, its start time was kept; apply it now.
+        if context.invocation_span.start == 0
+            && let Some(start_time) = self.take_pending_start_time(request_id)
+        {
+            debug!(
+                "Applying start time received before the Invoke event for request_id: {request_id}"
+            );
+            context.invocation_span.start = start_time;
+        }
+
         self.insert(context);
+    }
+
+    /// Keeps the start time of a request whose `Context` does not exist yet.
+    ///
+    /// A later entry for the same `request_id` replaces the earlier one.
+    fn stash_pending_start_time(&mut self, request_id: &str, start_time: i64) {
+        self.pending_start_times.retain(|(id, _)| id != request_id);
+        if self.pending_start_times.len() >= MAX_PENDING_START_TIMES
+            && let Some((evicted_id, _)) = self.pending_start_times.pop_front()
+        {
+            debug!(
+                "Discarding start time for request_id: {evicted_id}, no context was created before the pending start times filled up"
+            );
+        }
+        self.pending_start_times
+            .push_back((request_id.to_string(), start_time));
+    }
+
+    /// Removes and returns the start time kept for `request_id`, if any.
+    fn take_pending_start_time(&mut self, request_id: &str) -> Option<i64> {
+        let i = self
+            .pending_start_times
+            .iter()
+            .position(|(id, _)| id == request_id)?;
+        self.pending_start_times.remove(i).map(|(_, start)| start)
+    }
+
+    /// Drops every start time kept while waiting for an `Invoke` event.
+    pub fn clear_pending_start_times(&mut self) {
+        if !self.pending_start_times.is_empty() {
+            debug!(
+                "Discarding {} start time(s) that never got a context",
+                self.pending_start_times.len()
+            );
+        }
+        self.pending_start_times.clear();
     }
 
     /// Updates the `request_id` of a context with no `request_id` in the buffer.
@@ -489,7 +549,15 @@ impl ContextBuffer {
         {
             context.invocation_span.start = start_time;
         } else {
+            // Unchanged on purpose: this line still marks every time the start time
+            // could not be applied immediately, whatever the reason.
             debug!("Could not add start time - context not found");
+            // The most common reason is that `PlatformStart` was processed before the
+            // `Invoke` event of the same request, so keep the start time for `start_context`.
+            // Outcome lines: "Applying start time received before the Invoke event" (kept
+            // and used) or "Discarding start time ..." (evicted or cleared, never used).
+            debug!("Keeping start time for request_id: {request_id} until its context is created");
+            self.stash_pending_start_time(request_id, start_time);
         }
     }
 
@@ -709,6 +777,97 @@ mod tests {
 
         buffer.add_start_time(&request_id, 100);
         assert_eq!(buffer.get(&request_id).unwrap().invocation_span.start, 100);
+    }
+
+    #[test]
+    fn test_start_time_before_context_is_applied_when_context_is_created() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+        let request_id = String::from("1");
+
+        // PlatformStart first: no context yet, the start time must be kept.
+        buffer.add_start_time(&request_id, 100);
+        assert!(buffer.get(&request_id).is_none());
+
+        // Invoke event second: the kept start time lands in the new context.
+        buffer.start_context(&request_id, Span::default());
+        assert_eq!(buffer.get(&request_id).unwrap().invocation_span.start, 100);
+
+        // The entry is consumed.
+        assert!(buffer.pending_start_times.is_empty());
+    }
+
+    #[test]
+    fn test_normal_order_does_not_leave_pending_start_time() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+        let request_id = String::from("1");
+
+        buffer.start_context(&request_id, Span::default());
+        buffer.add_start_time(&request_id, 100);
+
+        assert_eq!(buffer.get(&request_id).unwrap().invocation_span.start, 100);
+        assert!(buffer.pending_start_times.is_empty());
+    }
+
+    #[test]
+    fn test_pending_start_time_only_applies_to_its_own_request() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+
+        buffer.add_start_time(&String::from("a"), 100);
+        buffer.start_context("b", Span::default());
+
+        assert_eq!(
+            buffer
+                .get(&String::from("b"))
+                .unwrap()
+                .invocation_span
+                .start,
+            0
+        );
+        assert_eq!(buffer.pending_start_times.len(), 1);
+    }
+
+    #[test]
+    fn test_pending_start_time_for_same_request_is_replaced() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+        let request_id = String::from("1");
+
+        buffer.add_start_time(&request_id, 100);
+        buffer.add_start_time(&request_id, 200);
+        assert_eq!(buffer.pending_start_times.len(), 1);
+
+        buffer.start_context(&request_id, Span::default());
+        assert_eq!(buffer.get(&request_id).unwrap().invocation_span.start, 200);
+    }
+
+    #[test]
+    fn test_pending_start_times_are_bounded() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+
+        for i in 0..(MAX_PENDING_START_TIMES + 10) {
+            buffer.add_start_time(&format!("req-{i}"), 1);
+        }
+
+        assert_eq!(buffer.pending_start_times.len(), MAX_PENDING_START_TIMES);
+        // The oldest entries were evicted, the newest are still there.
+        assert!(buffer.take_pending_start_time("req-0").is_none());
+        assert!(
+            buffer
+                .take_pending_start_time(&format!("req-{}", MAX_PENDING_START_TIMES + 9))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_clear_pending_start_times() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+
+        buffer.add_start_time(&String::from("a"), 1);
+        buffer.add_start_time(&String::from("b"), 2);
+        assert_eq!(buffer.pending_start_times.len(), 2);
+
+        buffer.clear_pending_start_times();
+        assert!(buffer.pending_start_times.is_empty());
+        assert!(buffer.take_pending_start_time("a").is_none());
     }
 
     #[test]

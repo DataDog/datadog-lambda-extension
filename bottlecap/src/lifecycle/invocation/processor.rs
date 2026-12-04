@@ -1080,6 +1080,7 @@ impl Processor {
     pub fn on_shutdown_event(&mut self) {
         // Fallback flush in case the sandbox shuts down before it's otherwise flushed.
         self.flush_pending_first_invocation_metric();
+        self.context_buffer.clear_pending_start_times();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3707,5 +3708,185 @@ mod tests {
                 "compute_on_extension={compute_on_extension}, client_computed_stats={client_computed_stats}"
             );
         }
+    }
+
+    // `PlatformStart` (telemetry listener) and the `Invoke` event (main loop) reach the
+    // processor independently, so either can be processed first. These tests drive one
+    // request through both orders and expect the same spans: the `aws.lambda` span starts at
+    // the `PlatformStart` time and the inferred API Gateway span covers the time from the API
+    // Gateway request to the end of the invocation.
+    async fn run_one_request(platform_start_first: bool) -> Vec<(String, i64, i64)> {
+        #[cfg(not(feature = "fips"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[cfg(feature = "fips")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let config = Arc::new(config::Config {
+            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
+            service: Some("test-service".to_string()),
+            ..config::Config::default()
+        });
+        let mut p = setup_with_config(Arc::clone(&config));
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (trace_sender, mut trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
+
+        let api_gateway_request_ms: i64 = 1_800_000_000_000;
+        let platform_start =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(api_gateway_request_ms + 28)
+                .expect("valid timestamp");
+        let request_id = String::from("req-A");
+
+        if platform_start_first {
+            p.on_platform_start(request_id.clone(), platform_start);
+            p.on_invoke_event(request_id.clone());
+        } else {
+            p.on_invoke_event(request_id.clone());
+            p.on_platform_start(request_id.clone(), platform_start);
+        }
+
+        let raw = crate::lifecycle::invocation::triggers::test_utils::read_json_file(
+            "api_gateway_rest_event.json",
+        )
+        .replace("1583349317135", &api_gateway_request_ms.to_string());
+        let payload: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        p.on_universal_instrumentation_start(HashMap::new(), payload, Some(request_id.clone()));
+        p.on_universal_instrumentation_end(
+            HashMap::from([
+                ("x-datadog-trace-id".to_string(), "1".to_string()),
+                ("x-datadog-parent-id".to_string(), "0".to_string()),
+                ("x-datadog-span-id".to_string(), "2".to_string()),
+                ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+            ]),
+            json!({"statusCode": 200}),
+            Some(request_id.clone()),
+        );
+        p.on_platform_runtime_done(
+            &request_id,
+            RuntimeDoneMetrics {
+                duration_ms: 53.0,
+                produced_bytes: None,
+            },
+            Status::Success,
+            None,
+            tags_provider,
+            trace_sender,
+            api_gateway_request_ms / 1000,
+        )
+        .await;
+
+        let mut spans = Vec::new();
+        while let Ok(info) = trace_rx.try_recv() {
+            let send_data = info.builder.build();
+            let libdd_trace_utils::tracer_payload::TracerPayloadCollection::V07(payloads) =
+                send_data.get_payloads()
+            else {
+                panic!("expected V07 payload");
+            };
+            for s in payloads
+                .iter()
+                .flat_map(|p| &p.chunks)
+                .flat_map(|c| &c.spans)
+            {
+                spans.push((s.name.clone(), s.start, s.duration));
+            }
+        }
+        spans.sort();
+        spans
+    }
+
+    // The main loop can still be waiting for its `/next` response while telemetry is being
+    // processed, so `PlatformRuntimeDone` can also be processed before the `Invoke` event.
+    // The start time kept from `PlatformStart` must survive until the context is created.
+    #[tokio::test]
+    async fn test_start_time_survives_runtime_done_processed_before_invoke_event() {
+        #[cfg(not(feature = "fips"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[cfg(feature = "fips")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let config = Arc::new(config::Config {
+            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
+            service: Some("test-service".to_string()),
+            ..config::Config::default()
+        });
+        let mut p = setup_with_config(Arc::clone(&config));
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (trace_sender, _trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
+        let request_id = String::from("req-A");
+        let platform_start_ms: i64 = 1_800_000_000_028;
+        let platform_start =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(platform_start_ms)
+                .expect("valid timestamp");
+
+        // PlatformStart -> PlatformRuntimeDone -> Invoke
+        p.on_platform_start(request_id.clone(), platform_start);
+        p.on_platform_runtime_done(
+            &request_id,
+            RuntimeDoneMetrics {
+                duration_ms: 53.0,
+                produced_bytes: None,
+            },
+            Status::Success,
+            None,
+            tags_provider,
+            trace_sender,
+            platform_start_ms / 1000,
+        )
+        .await;
+        p.on_invoke_event(request_id.clone());
+
+        assert_eq!(
+            p.context_buffer
+                .get(&request_id)
+                .expect("context created by the Invoke event")
+                .invocation_span
+                .start,
+            platform_start_ms * 1_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invoke_event_then_platform_start_sets_span_start() {
+        let spans = run_one_request(false).await;
+
+        let lambda = spans
+            .iter()
+            .find(|s| s.0 == "aws.lambda")
+            .expect("aws.lambda span");
+        let inferred = spans
+            .iter()
+            .find(|s| s.0 == "aws.apigateway")
+            .expect("inferred API Gateway span");
+        // Lambda started 28 ms after the API Gateway request and ran 53 ms.
+        assert_eq!(lambda.1, 1_800_000_000_028_000_000);
+        assert_eq!(lambda.2, 53_000_000);
+        assert_eq!(inferred.2, 81_000_000);
+    }
+
+    #[tokio::test]
+    async fn test_platform_start_before_invoke_event_keeps_start_time() {
+        let spans = run_one_request(true).await;
+
+        let lambda = spans
+            .iter()
+            .find(|s| s.0 == "aws.lambda")
+            .expect("aws.lambda span");
+        let inferred = spans
+            .iter()
+            .find(|s| s.0 == "aws.apigateway")
+            .expect("inferred API Gateway span");
+        // Same values as when the Invoke event is processed first.
+        assert_eq!(lambda.1, 1_800_000_000_028_000_000);
+        assert_eq!(lambda.2, 53_000_000);
+        assert_eq!(inferred.2, 81_000_000);
+        assert_eq!(spans, run_one_request(false).await);
     }
 }
