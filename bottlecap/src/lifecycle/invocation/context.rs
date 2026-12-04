@@ -507,18 +507,6 @@ impl ContextBuffer {
         self.pending_start_times.remove(i).map(|(_, start)| start)
     }
 
-    /// Drops the start time kept for `request_id`.
-    ///
-    /// Used when the request finished (`PlatformRuntimeDone`) without an `Invoke` event
-    /// ever creating a `Context`, so the entry can never be used.
-    pub fn discard_pending_start_time(&mut self, request_id: &str) {
-        if self.take_pending_start_time(request_id).is_some() {
-            debug!(
-                "Discarding start time for request_id: {request_id}, the request finished and no Invoke event created its context"
-            );
-        }
-    }
-
     /// Drops every start time kept while waiting for an `Invoke` event.
     pub fn clear_pending_start_times(&mut self) {
         if !self.pending_start_times.is_empty() {
@@ -567,7 +555,7 @@ impl ContextBuffer {
             // The most common reason is that `PlatformStart` was processed before the
             // `Invoke` event of the same request, so keep the start time for `start_context`.
             // Outcome lines: "Applying start time received before the Invoke event" (kept
-            // and used) or "Discarding start time ..." (never used).
+            // and used) or "Discarding start time ..." (evicted or cleared, never used).
             debug!("Keeping start time for request_id: {request_id} until its context is created");
             self.stash_pending_start_time(request_id, start_time);
         }
@@ -870,18 +858,16 @@ mod tests {
     }
 
     #[test]
-    fn test_discard_and_clear_pending_start_times() {
+    fn test_clear_pending_start_times() {
         let mut buffer = ContextBuffer::with_capacity(2);
 
         buffer.add_start_time(&String::from("a"), 1);
         buffer.add_start_time(&String::from("b"), 2);
-
-        buffer.discard_pending_start_time("a");
-        assert!(buffer.take_pending_start_time("a").is_none());
-        assert_eq!(buffer.pending_start_times.len(), 1);
+        assert_eq!(buffer.pending_start_times.len(), 2);
 
         buffer.clear_pending_start_times();
         assert!(buffer.pending_start_times.is_empty());
+        assert!(buffer.take_pending_start_time("a").is_none());
     }
 
     #[test]

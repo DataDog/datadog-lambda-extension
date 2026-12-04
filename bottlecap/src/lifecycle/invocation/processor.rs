@@ -679,9 +679,6 @@ impl Processor {
             debug!(
                 "Cannot process on platform runtime done, no invocation context found for request_id: {request_id}"
             );
-            // The request is over and no Invoke event created a context for it, so a
-            // start time kept from an early PlatformStart can never be used.
-            self.context_buffer.discard_pending_start_time(request_id);
             return None;
         };
         context.runtime_done_received = true;
@@ -3799,6 +3796,61 @@ mod tests {
         }
         spans.sort();
         spans
+    }
+
+    // The main loop can still be waiting for its `/next` response while telemetry is being
+    // processed, so `PlatformRuntimeDone` can also be processed before the `Invoke` event.
+    // The start time kept from `PlatformStart` must survive until the context is created.
+    #[tokio::test]
+    async fn test_start_time_survives_runtime_done_processed_before_invoke_event() {
+        #[cfg(not(feature = "fips"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[cfg(feature = "fips")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let config = Arc::new(config::Config {
+            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
+            service: Some("test-service".to_string()),
+            ..config::Config::default()
+        });
+        let mut p = setup_with_config(Arc::clone(&config));
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (trace_sender, _trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
+        let request_id = String::from("req-A");
+        let platform_start_ms: i64 = 1_800_000_000_028;
+        let platform_start =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(platform_start_ms)
+                .expect("valid timestamp");
+
+        // PlatformStart -> PlatformRuntimeDone -> Invoke
+        p.on_platform_start(request_id.clone(), platform_start);
+        p.on_platform_runtime_done(
+            &request_id,
+            RuntimeDoneMetrics {
+                duration_ms: 53.0,
+                produced_bytes: None,
+            },
+            Status::Success,
+            None,
+            tags_provider,
+            trace_sender,
+            platform_start_ms / 1000,
+        )
+        .await;
+        p.on_invoke_event(request_id.clone());
+
+        assert_eq!(
+            p.context_buffer
+                .get(&request_id)
+                .expect("context created by the Invoke event")
+                .invocation_span
+                .start,
+            platform_start_ms * 1_000_000
+        );
     }
 
     #[tokio::test]
