@@ -850,7 +850,7 @@ dependencies = [
 [[package]]
 name = "datadog-mock-intake"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fc89cb128a217385c2135a28fea158fc17d0ca40#fc89cb128a217385c2135a28fea158fc17d0ca40"
+source = "git+https://github.com/DataDog/serverless-components?rev=f93d4a86ee85e7d49f8b968e3b747c359c60325a#f93d4a86ee85e7d49f8b968e3b747c359c60325a"
 dependencies = [
  "bytes",
  "flate2",
