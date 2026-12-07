@@ -12,6 +12,7 @@ use crate::event_bus::Event;
 use crate::extension::telemetry::events::ReportMetrics;
 use crate::extension::telemetry::events::{Status, TelemetryEvent, TelemetryRecord};
 use crate::lifecycle::invocation::context::Context as InvocationContext;
+use crate::logger;
 use crate::logs::aggregator_service::AggregatorHandle;
 use crate::logs::processor::{Processor, Rule};
 use crate::tags::provider;
@@ -242,6 +243,9 @@ impl LambdaProcessor {
                 Err("Unable to parse log".into())
             }
             TelemetryRecord::Extension(v) => {
+                if logger::is_http_library_record(&v) {
+                    return Err("HTTP library log, kept out of Datadog".into());
+                }
                 let message = match v {
                     serde_json::Value::Object(obj) => Some(serde_json::to_string(&obj).unwrap_or_default()),
                     serde_json::Value::String(s) => Some(s),
@@ -328,7 +332,7 @@ impl LambdaProcessor {
                     error!("Failed to send PlatformRuntimeDone to the main event bus: {}", e);
                 }
 
-                let mut message = format!("END RequestId: {request_id}"); 
+                let mut message = format!("END RequestId: {request_id}");
                 let mut result_status = "info".to_string();
                 if let Some(metrics) = metrics {
                     self.invocation_context.runtime_duration_ms = metrics.duration_ms;
@@ -339,6 +343,9 @@ impl LambdaProcessor {
                         let _ = write!(message, " Task failed: {:?}", error_type.unwrap_or_default());
                         result_status = "error".to_string();
                     }
+                } else if status == Status::Timeout {
+                    message.push_str(" Task timed out");
+                    result_status = "error".to_string();
                 }
                 // Remove the `request_id` since no more orphan logs will be processed with this one
                 self.invocation_context.request_id = String::new();
@@ -425,12 +432,36 @@ impl LambdaProcessor {
                             message = format!("{message} Init Duration: {init_duration_ms:.2} ms");
                         }
 
+                        // Match CloudWatch REPORT status suffixes so non-success outcomes
+                        // remain visible when START/END lines are excluded.
+                        let result_status = match status {
+                            Status::Timeout => {
+                                message.push_str(" Status: timeout");
+                                Some("error".to_string())
+                            }
+                            Status::Error => {
+                                message.push_str(" Status: error");
+                                if let Some(error_type) = error_type.as_ref() {
+                                    let _ = write!(message, " Error Type: {error_type}");
+                                }
+                                Some("error".to_string())
+                            }
+                            Status::Failure => {
+                                message.push_str(" Status: failure");
+                                if let Some(error_type) = error_type.as_ref() {
+                                    let _ = write!(message, " Error Type: {error_type}");
+                                }
+                                Some("error".to_string())
+                            }
+                            Status::Success => None,
+                        };
+
                         Ok(Message::new(
                             message,
                             Some(request_id),
                             self.function_arn.clone(),
                             event.time.timestamp_millis(),
-                            None,
+                            result_status,
                         ))
                     }
                 }
@@ -689,7 +720,13 @@ impl LambdaProcessor {
         if is_platform_log(&log.message.message) {
             log.message.lambda.first_invocation = ctx.first_invocation;
         }
-        if log.message.message.starts_with("END RequestId:") {
+        // On-Demand mode emits both an END and a REPORT log per invocation; we prefer END since
+        // REPORT may arrive later. Managed Instance mode never emits an END (`PlatformRuntimeDone`),
+        // only REPORT (`PlatformReport`), so REPORT is the only log line available to carry it.
+        if log.message.message.starts_with("END RequestId:")
+            || (self.is_managed_instance_mode
+                && log.message.message.starts_with("REPORT RequestId:"))
+        {
             log.message
                 .lambda
                 .durable_execution_status
@@ -1031,6 +1068,29 @@ mod tests {
                 },
         ),
 
+        // platform runtime done timeout without metrics
+        platform_runtime_done_timeout_without_metrics: (
+            &TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::PlatformRuntimeDone {
+                    request_id: "test-request-id".to_string(),
+                    status: Status::Timeout,
+                    error_type: None,
+                    metrics: None,
+                }
+            },
+            Message {
+                    message: "END RequestId: test-request-id Task timed out".to_string(),
+                    lambda: Lambda {
+                        arn: "test-arn".to_string(),
+                        request_id: Some("test-request-id".to_string()),
+                    ..Lambda::default()
+                    },
+                    timestamp: 1_673_061_827_000,
+                    status: "error".to_string(),
+                },
+        ),
+
         // platform report
         platform_report: (
             &TelemetryEvent {
@@ -1059,6 +1119,99 @@ mod tests {
                     },
                     timestamp: 1_673_061_827_000,
                     status: "info".to_string(),
+                },
+        ),
+
+        // platform report - OnDemand timeout
+        platform_report_timeout: (
+            &TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::PlatformReport {
+                    error_type: None,
+                    status: Status::Timeout,
+                    request_id: "test-request-id".to_string(),
+                    metrics: ReportMetrics::OnDemand(OnDemandReportMetrics {
+                        duration_ms: 3000.0,
+                        billed_duration_ms: 3000,
+                        memory_size_mb: 256,
+                        max_memory_used_mb: 64,
+                        init_duration_ms: None,
+                        restore_duration_ms: None
+                    }),
+                    spans: None,
+                }
+            },
+            Message {
+                    message: "REPORT RequestId: test-request-id Duration: 3000.00 ms Runtime Duration: 0.00 ms Post Runtime Duration: 0.00 ms Billed Duration: 3000 ms Memory Size: 256 MB Max Memory Used: 64 MB Status: timeout".to_string(),
+                    lambda: Lambda {
+                        arn: "test-arn".to_string(),
+                        request_id: Some("test-request-id".to_string()),
+                    ..Lambda::default()
+                    },
+                    timestamp: 1_673_061_827_000,
+                    status: "error".to_string(),
+                },
+        ),
+
+        // platform report - OnDemand error
+        platform_report_error: (
+            &TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::PlatformReport {
+                    error_type: Some("Runtime.ExitError".to_string()),
+                    status: Status::Error,
+                    request_id: "test-request-id".to_string(),
+                    metrics: ReportMetrics::OnDemand(OnDemandReportMetrics {
+                        duration_ms: 100.0,
+                        billed_duration_ms: 100,
+                        memory_size_mb: 256,
+                        max_memory_used_mb: 64,
+                        init_duration_ms: None,
+                        restore_duration_ms: None
+                    }),
+                    spans: None,
+                }
+            },
+            Message {
+                    message: "REPORT RequestId: test-request-id Duration: 100.00 ms Runtime Duration: 0.00 ms Post Runtime Duration: 0.00 ms Billed Duration: 100 ms Memory Size: 256 MB Max Memory Used: 64 MB Status: error Error Type: Runtime.ExitError".to_string(),
+                    lambda: Lambda {
+                        arn: "test-arn".to_string(),
+                        request_id: Some("test-request-id".to_string()),
+                    ..Lambda::default()
+                    },
+                    timestamp: 1_673_061_827_000,
+                    status: "error".to_string(),
+                },
+        ),
+
+        // platform report - OnDemand failure
+        platform_report_failure: (
+            &TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::PlatformReport {
+                    error_type: Some("Runtime.Unknown".to_string()),
+                    status: Status::Failure,
+                    request_id: "test-request-id".to_string(),
+                    metrics: ReportMetrics::OnDemand(OnDemandReportMetrics {
+                        duration_ms: 100.0,
+                        billed_duration_ms: 100,
+                        memory_size_mb: 256,
+                        max_memory_used_mb: 64,
+                        init_duration_ms: None,
+                        restore_duration_ms: None
+                    }),
+                    spans: None,
+                }
+            },
+            Message {
+                    message: "REPORT RequestId: test-request-id Duration: 100.00 ms Runtime Duration: 0.00 ms Post Runtime Duration: 0.00 ms Billed Duration: 100 ms Memory Size: 256 MB Max Memory Used: 64 MB Status: failure Error Type: Runtime.Unknown".to_string(),
+                    lambda: Lambda {
+                        arn: "test-arn".to_string(),
+                        request_id: Some("test-request-id".to_string()),
+                    ..Lambda::default()
+                    },
+                    timestamp: 1_673_061_827_000,
+                    status: "error".to_string(),
                 },
         ),
 
@@ -2330,6 +2483,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_http_library_log_is_not_sent() {
+        let config = Arc::new(config::Config::default());
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(2);
+        let mut processor =
+            LambdaProcessor::new(tags_provider, Arc::clone(&config), tx.clone(), true);
+
+        let event = TelemetryEvent {
+            time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+            record: TelemetryRecord::Extension(Value::String(
+                r#"{"target":"hyper_util::client::legacy::connect::http","status":"DEBUG","message":"DD_EXTENSION | DEBUG | connecting to 34.149.115.168:443"}"#
+                    .to_string(),
+            )),
+        };
+        assert!(processor.make_log(event).await.is_err());
+    }
+
+    #[tokio::test]
     async fn test_get_intake_log_non_string_level_defaults_to_info() {
         let config = Arc::new(config::Config {
             service: Some("test-service".to_string()),
@@ -2666,6 +2841,66 @@ mod tests {
                     status: Status::Success,
                     error_type: None,
                     metrics: None,
+                },
+            };
+            let (aggregator_service, aggregator_handle) = AggregatorService::default();
+            tokio::spawn(async move { aggregator_service.run().await });
+            processor.process(event, &aggregator_handle).await;
+            let batches = aggregator_handle.get_batches().await.unwrap();
+            let logs: Vec<serde_json::Value> = serde_json::from_slice(&batches[0]).unwrap();
+            assert_eq!(
+                logs[0]["message"]["lambda"]["durable_function.execution_status"],
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execution_status_on_report_log_in_managed_instance_mode() {
+        for (execution_status, expected) in [
+            (Some("SUCCEEDED"), serde_json::json!("SUCCEEDED")),
+            (None, serde_json::Value::Null),
+        ] {
+            let config = Arc::new(config::Config {
+                service: Some("test-service".to_string()),
+                ext: config::LambdaConfig {
+                    serverless_logs_enabled: true,
+                    ..Default::default()
+                },
+                ..config::Config::default()
+            });
+            let tags_provider = Arc::new(provider::Provider::new(
+                Arc::clone(&config),
+                LAMBDA_RUNTIME_SLUG.to_string(),
+                &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+            ));
+            let (tx, _) = tokio::sync::mpsc::channel(2);
+            let mut processor = LambdaProcessor::new(
+                tags_provider,
+                config,
+                tx,
+                true, // Managed Instance mode
+            );
+            processor.lambda_durable_function_log_buffer_size = 50;
+            processor.is_durable_function = Some(true);
+            processor.invocation_context.request_id = "req-report".to_string();
+            processor.insert_to_durable_context_map(
+                "req-report",
+                "exec-id-123",
+                "exec-name-abc",
+                Some(false),
+                execution_status.map(str::to_string),
+            );
+            let event = TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::PlatformReport {
+                    request_id: "req-report".to_string(),
+                    metrics: ReportMetrics::ManagedInstance(ManagedInstanceReportMetrics {
+                        duration_ms: 123.45,
+                    }),
+                    status: Status::Success,
+                    error_type: None,
+                    spans: None,
                 },
             };
             let (aggregator_service, aggregator_handle) = AggregatorService::default();

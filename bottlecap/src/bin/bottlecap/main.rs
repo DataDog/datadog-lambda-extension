@@ -44,7 +44,10 @@ use bottlecap::{
         invocation::processor_service::{InvocationProcessorHandle, InvocationProcessorService},
         listener::Listener as LifecycleListener,
     },
-    logger,
+    logger::{
+        self,
+        cold_start::{ColdStartDurations, elapsed_ms},
+    },
     logs::{
         agent::LogsAgent,
         aggregator_service::{
@@ -61,26 +64,19 @@ use bottlecap::{
         provider::Provider as TagProvider,
     },
     traces::{
-        http_client as trace_http_client,
         propagation::DatadogCompositePropagator,
         proxy_aggregator,
-        proxy_flusher::Flusher as ProxyFlusher,
-        span_dedup_service,
-        stats_aggregator::StatsAggregator,
-        stats_concentrator_service::{StatsConcentratorHandle, StatsConcentratorService},
-        stats_flusher,
+        stats_concentrator_service::StatsConcentratorHandle,
         stats_generator::StatsGenerator,
-        stats_processor, trace_agent,
         trace_aggregator::SendDataBuilderInfo,
-        trace_aggregator_service::{
-            AggregatorHandle as TraceAggregatorHandle, AggregatorService as TraceAggregatorService,
-        },
-        trace_flusher,
         trace_processor::{self, SendingTraceProcessor},
     },
 };
 use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
-use decrypt::resolve_secrets;
+use datadog_serverless_logging::{LEVEL_BY_TARGET_ENV_VAR, build_env_filter};
+use decrypt::{
+    has_additional_endpoints_secrets, resolve_additional_endpoints_secrets, resolve_secrets,
+};
 use dogstatsd::{
     aggregator::{
         AggregatorHandle as MetricsAggregatorHandle, AggregatorService as MetricsAggregatorService,
@@ -95,7 +91,6 @@ use dogstatsd::{
     flusher::{Flusher as MetricsFlusher, FlusherConfig as MetricsFlusherConfig},
     metric::{EMPTY_TAGS, SortedTags},
 };
-use libdd_trace_obfuscation::obfuscation_config;
 use reqwest::Client;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::hash_map, env, path::Path, str::FromStr, sync::Arc};
@@ -103,16 +98,28 @@ use tokio::time::Instant;
 use tokio::{sync::Mutex as TokioMutex, sync::mpsc::Sender};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
-use tracing_subscriber::EnvFilter;
 use ustr::Ustr;
+
+fn resolve_dsm_service(
+    configured_service: Option<&str>,
+    canonical_resource_name: Option<&str>,
+) -> String {
+    configured_service
+        .map(std::string::ToString::to_string)
+        .or_else(|| canonical_resource_name.map(std::string::ToString::to_string))
+        .unwrap_or_else(|| "aws.lambda".to_string())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let start_time = Instant::now();
+    let mut cold_start_durations = ColdStartDurations::new(Instant::now());
     init_ustr();
     enable_logging_subsystem();
-    let aws_config = AwsConfig::from_env(start_time);
+    cold_start_durations.enable_logging_ms = elapsed_ms(cold_start_durations.start_time);
+    let step_start_time = Instant::now();
+    let aws_config = AwsConfig::from_env(cold_start_durations.start_time);
     log_fips_status(&aws_config.region);
+    cold_start_durations.load_aws_config_ms = elapsed_ms(step_start_time);
     let version_without_next = EXTENSION_VERSION.split('-').next().unwrap_or("NA");
     debug!("Starting Datadog Extension v{version_without_next}");
     // Tokio sizes its worker pool from available_parallelism(); logging it makes the
@@ -132,10 +139,18 @@ async fn main() -> anyhow::Result<()> {
         debug!("DD_DEBUG_WAIT_FOR_ATTACH: Continuing execution...");
     }
 
+    let step_start_time = Instant::now();
     prepare_client_provider()?;
     // Separate checkpoint so the next difference isolates the TLS client build from
     // crypto-provider setup (the latter is non-trivial in FIPS builds).
-    log_init_checkpoint(start_time, "crypto_provider_ready");
+    log_init_checkpoint(cold_start_durations.start_time, "crypto_provider_ready");
+
+    // Lambda starts the runtime once every extension has registered, and
+    // tracers probe `/info` early in their init. Bind the trace agent's port
+    // before registering, so that probe queues instead of being refused.
+    let trace_listener = bottlecap::traces::trace_agent::TraceAgent::bind_listener(None)
+        .inspect_err(|e| error!("Error starting trace agent: {e:?}"))
+        .ok();
 
     // Build the register/`/next` reqwest client and register the extension on a
     // background task. Both the TLS client build (which loads native root certs)
@@ -162,6 +177,8 @@ async fn main() -> anyhow::Result<()> {
         })
         .await
         .map_err(|e| anyhow::anyhow!("Failed to join client build task: {e:?}"))??;
+        let create_client_ms = elapsed_ms(step_start_time);
+        let register_start_time = Instant::now();
         let response = extension::register(
             &client,
             &runtime_api,
@@ -170,28 +187,43 @@ async fn main() -> anyhow::Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!("Failed to register extension: {e:?}"))?;
-        Ok::<_, anyhow::Error>((client, response))
+        let register_ms = elapsed_ms(register_start_time);
+        Ok::<_, anyhow::Error>((client, response, create_client_ms, register_ms))
     });
 
     // First load the AWS configuration
     let lambda_directory: String =
         env::var("LAMBDA_TASK_ROOT").unwrap_or_else(|_| "/var/task".to_string());
-    let config = Arc::new(config::get_config(Path::new(&lambda_directory)));
-    log_init_checkpoint(start_time, "config_parse");
-
     let aws_config = Arc::new(aws_config);
+
+    let step_start_time = Instant::now();
+    let mut lambda_config = config::get_config(Path::new(&lambda_directory));
+    cold_start_durations.load_config_ms = elapsed_ms(step_start_time);
+    if has_additional_endpoints_secrets(&lambda_config) {
+        let step_start_time = Instant::now();
+        resolve_additional_endpoints_secrets(&mut lambda_config, &aws_config).await;
+        cold_start_durations.resolve_additional_endpoint_secrets_ms =
+            Some(elapsed_ms(step_start_time));
+    }
+    let config = Arc::new(lambda_config);
+    log_init_checkpoint(cold_start_durations.start_time, "config_parse");
+
     // Build one shared reqwest::Client for metrics, logs, trace proxy flushing, and calls to
     // Datadog APIs (e.g. delegated auth). reqwest::Client is Arc-based internally, so cloning
     // just increments a refcount and shares the connection pool. Its TLS build overlaps with
     // the register client build kicked off above.
     let shared_client = bottlecap::http::get_client(&config);
     let api_key_factory = create_api_key_factory(&config, &aws_config, &shared_client);
-    log_init_checkpoint(start_time, "shared_client_ready");
+    log_init_checkpoint(cold_start_durations.start_time, "shared_client_ready");
 
-    let (client, r) = register_handle
+    let step_start_time = Instant::now();
+    let (client, r, create_client_ms, register_ms) = register_handle
         .await
         .map_err(|e| anyhow::anyhow!("Failed to join task: {e:?}"))??;
-    log_init_checkpoint(start_time, "register_ready");
+    cold_start_durations.create_extensions_api_client_ms = create_client_ms;
+    cold_start_durations.register_extension_ms = register_ms;
+    cold_start_durations.wait_for_register_ms = elapsed_ms(step_start_time);
+    log_init_checkpoint(cold_start_durations.start_time, "register_ready");
 
     match extension_loop_active(
         Arc::clone(&aws_config),
@@ -200,7 +232,8 @@ async fn main() -> anyhow::Result<()> {
         shared_client,
         &r,
         Arc::clone(&api_key_factory),
-        start_time,
+        cold_start_durations,
+        trace_listener,
     )
     .await
     {
@@ -259,13 +292,20 @@ fn enable_logging_subsystem() {
     )
     .unwrap_or(LogLevel::Info);
 
-    let env_filter = format!(
-        "h2=off,hyper=off,reqwest=off,rustls=off,datadog-trace-mini-agent=off,{log_level:?}",
-    );
+    let http_libraries_off: Vec<String> = logger::HTTP_LIBRARY_TARGETS
+        .iter()
+        .map(|target| format!("{target}=off"))
+        .collect();
+    let (env_filter, invalid_entries) = build_env_filter(
+        &format!(
+            "{},datadog-trace-mini-agent=off,{log_level:?}",
+            http_libraries_off.join(",")
+        ),
+        &std::env::var(LEVEL_BY_TARGET_ENV_VAR).unwrap_or_default(),
+    )
+    .expect("could not parse log level in configuration");
     let subscriber = tracing_subscriber::fmt::Subscriber::builder()
-        .with_env_filter(
-            EnvFilter::try_new(env_filter).expect("could not parse log level in configuration"),
-        )
+        .with_env_filter(env_filter)
         .with_level(true)
         .with_thread_names(false)
         .with_thread_ids(false)
@@ -277,6 +317,9 @@ fn enable_logging_subsystem() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
+    if !invalid_entries.is_empty() {
+        warn!("Ignoring invalid {LEVEL_BY_TARGET_ENV_VAR} entries: {invalid_entries:?}");
+    }
     debug!("Logging subsystem enabled");
 }
 
@@ -339,7 +382,7 @@ async fn extension_loop_idle(
     aws_config: &AwsConfig,
 ) -> anyhow::Result<()> {
     loop {
-        match extension::next_event(client, &r.extension_id, &aws_config.runtime_api).await {
+        match extension::next_event(client, &aws_config.runtime_api, &r.extension_id).await {
             Ok(_) => {
                 debug!("Extension is idle, skipping next event");
             }
@@ -352,6 +395,7 @@ async fn extension_loop_idle(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn extension_loop_active(
     aws_config: Arc<AwsConfig>,
     config: &Arc<Config>,
@@ -359,7 +403,8 @@ async fn extension_loop_active(
     shared_client: reqwest::Client,
     r: &RegisterResponse,
     api_key_factory: Arc<ApiKeyFactory>,
-    start_time: Instant,
+    mut cold_start_durations: ColdStartDurations,
+    trace_listener: Option<tokio::net::TcpListener>,
 ) -> anyhow::Result<()> {
     let (mut event_bus, event_bus_tx) = EventBus::run();
 
@@ -381,6 +426,7 @@ async fn extension_loop_active(
         &shared_client,
     );
 
+    let step_start_time = Instant::now();
     let (metrics_flushers, metrics_aggregator_handle, dogstatsd_cancel_token) = start_dogstatsd(
         tags_provider.clone(),
         Arc::clone(&api_key_factory),
@@ -388,9 +434,57 @@ async fn extension_loop_active(
         &shared_client,
     )
     .await;
-    log_init_checkpoint(start_time, "dogstatsd_started");
+    cold_start_durations.start_dogstatsd_ms = elapsed_ms(step_start_time);
+    log_init_checkpoint(cold_start_durations.start_time, "dogstatsd_started");
 
     let propagator = Arc::new(DatadogCompositePropagator::new(Arc::clone(config)));
+
+    // Shared proxy aggregator (used by the trace agent's proxy endpoints and,
+    // when enabled, the extension-side DSM processor).
+    let proxy_aggregator = Arc::new(TokioMutex::new(proxy_aggregator::Aggregator::default()));
+
+    // Extension-side Data Streams Monitoring (consume checkpoints), gated by
+    // DD_DATA_STREAMS_ENABLED.
+    let dsm_processor = if config.ext.dsm_consume_enabled {
+        let canonical_resource_name = tags_provider.get_canonical_resource_name();
+        let dsm_service = resolve_dsm_service(
+            config.service.as_deref(),
+            canonical_resource_name.as_deref(),
+        );
+        let dsm_env = config.env.clone().unwrap_or_default();
+        let dsm_version = config.version.clone().unwrap_or_default();
+        let mut dsm_tags: Vec<String> = config
+            .tags
+            .iter()
+            .map(|(key, value)| format!("{key}:{value}"))
+            .collect();
+        dsm_tags.sort();
+
+        debug!(
+            "DSM startup config: enabled={}, service={}, env={}, version={}, apm_dd_url={}, tags={:?}",
+            config.ext.dsm_consume_enabled,
+            dsm_service,
+            dsm_env,
+            dsm_version,
+            config.apm_dd_url,
+            dsm_tags
+        );
+
+        Some(Arc::new(
+            bottlecap::traces::data_streams::DsmProcessor::new(
+                dsm_service,
+                dsm_env,
+                EXTENSION_VERSION.to_string(),
+                dsm_version,
+                dsm_tags,
+                &config.apm_dd_url,
+                Arc::clone(&proxy_aggregator),
+            ),
+        ))
+    } else {
+        None
+    };
+
     // Lifecycle Invocation Processor
     let (invocation_processor_handle, invocation_processor_service) =
         InvocationProcessorService::new(
@@ -400,16 +494,22 @@ async fn extension_loop_active(
             metrics_aggregator_handle.clone(),
             Arc::clone(&propagator),
             durable_context_tx,
+            dsm_processor.clone(),
         );
     tokio::spawn(async move {
         invocation_processor_service.run().await;
     });
 
     // AppSec processor (if enabled)
+    let step_start_time = Instant::now();
     let appsec_processor = match AppSecProcessor::new(config) {
-        Ok(p) => Some(Arc::new(TokioMutex::new(p))),
+        Ok(p) => {
+            cold_start_durations.create_appsec_processor_ms = Some(elapsed_ms(step_start_time));
+            Some(Arc::new(TokioMutex::new(p)))
+        }
         Err(AppSecFeatureDisabled) => None,
         Err(e) => {
+            cold_start_durations.create_appsec_processor_ms = Some(elapsed_ms(step_start_time));
             error!(
                 "AAP | error creating App & API Protection processor, the feature will be disabled: {e}"
             );
@@ -417,24 +517,26 @@ async fn extension_loop_active(
         }
     };
 
-    let (
-        trace_agent_channel,
+    let bottlecap::startup::TraceAgentPipeline {
+        trace_tx: trace_agent_channel,
         trace_flusher,
         trace_processor,
         stats_flusher,
         proxy_flusher,
-        trace_agent_shutdown_token,
+        shutdown_token: trace_agent_shutdown_token,
         stats_concentrator,
         trace_aggregator_handle,
-    ) = start_trace_agent(
+    } = bottlecap::startup::start_trace_agent(
         config,
         &api_key_factory,
         &tags_provider,
         invocation_processor_handle.clone(),
         appsec_processor.clone(),
         &shared_client,
+        Arc::clone(&proxy_aggregator),
+        trace_listener,
     );
-    log_init_checkpoint(start_time, "trace_agent_started");
+    log_init_checkpoint(cold_start_durations.start_time, "trace_agent_started");
 
     let api_runtime_proxy_shutdown_signal = start_api_runtime_proxy(
         config,
@@ -454,17 +556,18 @@ async fn extension_loop_active(
         }
     });
 
+    let step_start_time = Instant::now();
     let telemetry_listener_cancel_token = setup_telemetry_client(
         client,
         &r.extension_id,
         &aws_config.runtime_api,
         logs_agent_channel,
-        event_bus_tx.clone(),
         config.ext.serverless_logs_enabled,
         aws_config.is_managed_instance_mode(),
     )
     .await?;
-    log_init_checkpoint(start_time, "telemetry_subscribed");
+    cold_start_durations.start_telemetry_listener_ms = elapsed_ms(step_start_time);
+    log_init_checkpoint(cold_start_durations.start_time, "telemetry_subscribed");
 
     let otlp_cancel_token = start_otlp_agent(
         config,
@@ -472,6 +575,7 @@ async fn extension_loop_active(
         trace_processor.clone(),
         trace_agent_channel.clone(),
         stats_concentrator.clone(),
+        Arc::clone(&proxy_aggregator),
     );
 
     // Validate and get the appropriate flush strategy for the current mode
@@ -482,10 +586,15 @@ async fn extension_loop_active(
 
     debug!(
         "Datadog Next-Gen Extension ready in {:}ms",
-        start_time.elapsed().as_millis().to_string()
+        cold_start_durations
+            .start_time
+            .elapsed()
+            .as_millis()
+            .to_string()
     );
+    cold_start_durations.log();
     // Terminal checkpoint so the whole init timeline is one greppable "INIT |" series.
-    log_init_checkpoint(start_time, "ready");
+    log_init_checkpoint(cold_start_durations.start_time, "ready");
 
     if aws_config.is_managed_instance_mode() {
         // Clone Arc references for the background flusher task
@@ -495,6 +604,7 @@ async fn extension_loop_active(
         let stats_flusher_clone = Arc::clone(&stats_flusher);
         let proxy_flusher_clone = proxy_flusher.clone();
         let metrics_aggr_handle_clone = metrics_aggregator_handle.clone();
+        let dsm_processor_clone = dsm_processor.clone();
 
         // In Managed Instance mode, create a separate interval for the background flusher task.
         // We don't reuse race_flush_interval because we need to configure the missed tick
@@ -525,6 +635,7 @@ async fn extension_loop_active(
                 proxy_flusher_clone,
                 metrics_flushers_clone,
                 metrics_aggr_handle_clone,
+                dsm_processor_clone,
             );
 
             loop {
@@ -652,8 +763,8 @@ async fn extension_loop_active(
         // Shutdown sequence
         debug!("Initiating shutdown sequence");
 
-        // Wait for tombstone event from telemetry listener to ensure all events are processed
-        // This is the result of code refactoring which is shared by OnDemand mode as well.
+        // Process remaining events. The logs agent isn't cancelled in this mode, so no Tombstone
+        // arrives and this ends on the idle timeout.
         wait_for_tombstone_event(
             &mut event_bus,
             &invocation_processor_handle,
@@ -699,6 +810,7 @@ async fn extension_loop_active(
         proxy_flusher.clone(),
         Arc::clone(&metrics_flushers),
         metrics_aggregator_handle.clone(),
+        dsm_processor.clone(),
     );
     handle_next_invocation(next_lambda_response, &invocation_processor_handle).await;
     loop {
@@ -782,12 +894,9 @@ async fn extension_loop_active(
         }
 
         if let NextEventResponse::Shutdown { .. } = maybe_shutdown_event {
-            // Cancel Telemetry API listener
-            // Important to do this first, so we can receive the Tombstone event which signals
-            // that there are no more Telemetry events to process
+            // Stop the Telemetry API listener, then let the logs agent drain. The agent sends the
+            // Tombstone only after it has forwarded every telemetry event to the event bus.
             telemetry_listener_cancel_token.cancel();
-
-            // Cancel Logs Agent which might have Telemetry API events to process
             logs_agent_cancel_token.cancel();
 
             // Drop the event bus sender to allow the channel to close properly
@@ -795,7 +904,7 @@ async fn extension_loop_active(
 
             // Redrive/block on any failed payloads
             flushing_service.await_handles().await;
-            // Wait for tombstone event from telemetry listener to ensure all events are processed
+            // Wait for the Tombstone from the logs agent to ensure all events are processed
             wait_for_tombstone_event(
                 &mut event_bus,
                 &invocation_processor_handle,
@@ -837,7 +946,7 @@ async fn extension_loop_active(
     }
 }
 
-/// Wait for the `Tombstone` event from telemetry listener to ensure all events are processed.
+/// Wait for the `Tombstone` event from the logs agent to ensure all events are processed.
 /// This function will timeout after the specified duration to prevent hanging indefinitely.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_tombstone_event(
@@ -1161,121 +1270,6 @@ fn start_logs_agent(
     )
 }
 
-#[allow(clippy::type_complexity)]
-fn start_trace_agent(
-    config: &Arc<Config>,
-    api_key_factory: &Arc<ApiKeyFactory>,
-    tags_provider: &Arc<TagProvider>,
-    invocation_processor_handle: InvocationProcessorHandle,
-    appsec_processor: Option<Arc<TokioMutex<AppSecProcessor>>>,
-    client: &Client,
-) -> (
-    Sender<SendDataBuilderInfo>,
-    Arc<trace_flusher::TraceFlusher>,
-    Arc<trace_processor::ServerlessTraceProcessor>,
-    Arc<stats_flusher::StatsFlusher>,
-    Arc<ProxyFlusher>,
-    tokio_util::sync::CancellationToken,
-    StatsConcentratorHandle,
-    TraceAggregatorHandle,
-) {
-    // Build one shared hyper-based HTTP client for trace and stats flushing.
-    // This client type is required by libdd_trace_utils for SendData::send().
-    let trace_http_client = trace_http_client::create_client(
-        config.proxy_https.as_ref(),
-        config.tls_cert_file.as_ref(),
-        config.skip_ssl_validation,
-    )
-    .expect("Failed to create trace HTTP client");
-
-    // Stats
-    let (stats_concentrator_service, stats_concentrator_handle) =
-        StatsConcentratorService::new(Arc::clone(config));
-    tokio::spawn(stats_concentrator_service.run());
-    let stats_aggregator: Arc<TokioMutex<StatsAggregator>> = Arc::new(TokioMutex::new(
-        StatsAggregator::new_with_concentrator(stats_concentrator_handle.clone()),
-    ));
-    let stats_flusher = Arc::new(stats_flusher::StatsFlusher::new(
-        api_key_factory.clone(),
-        stats_aggregator.clone(),
-        Arc::clone(config),
-        trace_http_client.clone(),
-        libdd_trace_utils::config_utils::trace_stats_url(&config.site),
-    ));
-
-    let stats_processor = Arc::new(stats_processor::ServerlessStatsProcessor {});
-
-    // Traces
-    let (trace_aggregator_service, trace_aggregator_handle) = TraceAggregatorService::default();
-    tokio::spawn(trace_aggregator_service.run());
-
-    let trace_flusher = Arc::new(trace_flusher::TraceFlusher::new(
-        trace_aggregator_handle.clone(),
-        config.clone(),
-        api_key_factory.clone(),
-        trace_http_client,
-    ));
-
-    let obfuscation_config = obfuscation_config::ObfuscationConfig {
-        tag_replace_rules: config.apm_replace_tags.clone(),
-        http: obfuscation_config::HttpConfig {
-            remove_paths_with_digits: config.apm_config_obfuscation_http_remove_paths_with_digits,
-            remove_query_string: config.apm_config_obfuscation_http_remove_query_string,
-        },
-        ..Default::default()
-    };
-
-    let trace_processor = Arc::new(trace_processor::ServerlessTraceProcessor {
-        obfuscation_config: Arc::new(obfuscation_config),
-    });
-
-    let (span_dedup_service, span_dedup_handle) = span_dedup_service::DedupService::new();
-    tokio::spawn(span_dedup_service.run());
-
-    // Proxy
-    let proxy_aggregator = Arc::new(TokioMutex::new(proxy_aggregator::Aggregator::default()));
-    let proxy_flusher = Arc::new(ProxyFlusher::new(
-        api_key_factory.clone(),
-        Arc::clone(&proxy_aggregator),
-        Arc::clone(tags_provider),
-        Arc::clone(config),
-        client.clone(),
-    ));
-
-    let trace_agent = trace_agent::TraceAgent::new(
-        Arc::clone(config),
-        trace_aggregator_handle.clone(),
-        trace_processor.clone(),
-        stats_aggregator,
-        stats_processor,
-        proxy_aggregator,
-        invocation_processor_handle,
-        appsec_processor,
-        Arc::clone(tags_provider),
-        stats_concentrator_handle.clone(),
-        span_dedup_handle,
-    );
-    let trace_agent_channel = trace_agent.get_sender_copy();
-    let shutdown_token = trace_agent.shutdown_token();
-
-    tokio::spawn(async move {
-        if let Err(e) = trace_agent.start().await {
-            error!("Error starting trace agent: {e:?}");
-        }
-    });
-
-    (
-        trace_agent_channel,
-        trace_flusher,
-        trace_processor,
-        stats_flusher,
-        proxy_flusher,
-        shutdown_token,
-        stats_concentrator_handle,
-        trace_aggregator_handle,
-    )
-}
-
 async fn start_dogstatsd(
     tags_provider: Arc<TagProvider>,
     api_key_factory: Arc<ApiKeyFactory>,
@@ -1428,16 +1422,15 @@ async fn setup_telemetry_client(
     extension_id: &str,
     runtime_api: &str,
     logs_tx: Sender<TelemetryEvent>,
-    event_bus_tx: Sender<Event>,
     logs_enabled: bool,
     managed_instance_mode: bool,
 ) -> anyhow::Result<CancellationToken> {
-    let listener = TelemetryListener::new(EXTENSION_HOST_IP, TELEMETRY_PORT, logs_tx, event_bus_tx);
+    let listener = TelemetryListener::new(EXTENSION_HOST_IP, TELEMETRY_PORT, logs_tx);
 
     let cancel_token = listener.cancel_token();
     match listener.start() {
         Ok(()) => {
-            // Drop the listener, so event_bus_tx is closed
+            // Drop the listener, so its `logs_tx` doesn't keep the logs agent's channel open
             drop(listener);
         }
         Err(e) => {
@@ -1465,6 +1458,7 @@ fn start_otlp_agent(
     trace_processor: Arc<dyn trace_processor::TraceProcessor + Send + Sync>,
     trace_tx: Sender<SendDataBuilderInfo>,
     stats_concentrator: StatsConcentratorHandle,
+    proxy_aggregator: Arc<TokioMutex<proxy_aggregator::Aggregator>>,
 ) -> Option<CancellationToken> {
     if !should_enable_otlp_agent(config) {
         return None;
@@ -1479,6 +1473,7 @@ fn start_otlp_agent(
         trace_processor,
         trace_tx,
         stats_generator,
+        proxy_aggregator,
         cancel_token.clone(),
     );
 
@@ -1509,6 +1504,7 @@ fn start_api_runtime_proxy(
         invocation_processor_handle.clone(),
         appsec_processor,
         propagator,
+        config.ext.dsm_consume_enabled,
     )
     .ok()
 }
@@ -1532,5 +1528,31 @@ mod flush_handles_tests {
         sleep(Duration::from_millis(10)).await;
 
         assert!(!handles.has_pending());
+    }
+}
+
+#[cfg(test)]
+mod dsm_config_tests {
+    use super::resolve_dsm_service;
+
+    #[test]
+    fn preserves_explicit_service_case() {
+        assert_eq!(
+            resolve_dsm_service(Some("MyMixedCaseService"), Some("function-name")),
+            "MyMixedCaseService"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_canonical_resource_name() {
+        assert_eq!(
+            resolve_dsm_service(None, Some("FunctionName")),
+            "FunctionName"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_aws_lambda_when_unset() {
+        assert_eq!(resolve_dsm_service(None, None), "aws.lambda");
     }
 }

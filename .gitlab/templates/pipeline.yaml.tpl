@@ -20,6 +20,22 @@ variables:
   CI_DOCKER_TARGET_IMAGE: registry.ddbuild.io/ci/datadog-lambda-extension
   CI_DOCKER_TARGET_VERSION: latest
 
+.dd-pkg-publish:
+  image: registry.ddbuild.io/agent-delivery/dd-pkg:v0.10.0@sha256:8be3aa0cf72ceebe98f1683af84b943fec34d3ca410530f6301f13b6b6894eb1
+  tags: ["arch:arm64"]
+  variables:
+    IMG_SIGNING: "false"
+    PUBLIC_IMAGES_PUBLISH_TIMEOUT: "1800"
+  script:
+    - |
+      set -eu
+      dd-pkg version
+      set -- publish-image --timeout "${PUBLIC_IMAGES_PUBLISH_TIMEOUT}" --poll-interval 30 --signing="${IMG_SIGNING}"
+      [ -n "${IMG_REGISTRIES:-}" ] && set -- "$@" --registries "${IMG_REGISTRIES}"
+      [ -n "${IMG_SOURCES:-}" ] && set -- "$@" --sources "${IMG_SOURCES}"
+      [ -n "${IMG_DESTINATIONS:-}" ] && set -- "$@" --destinations "${IMG_DESTINATIONS}"
+      dd-pkg "$@"
+
 cargo fmt:
   stage: test
   tags: ["arch:amd64"]
@@ -47,12 +63,15 @@ cargo clippy:
     # We need to do these separately because the fips feature is incompatible with the default feature.
     - cargo clippy --workspace --features default
     - cargo clippy --workspace --no-default-features --features fips
+    # The test-mode feature gates the bottlecap-test-mode binary via
+    # required-features, so no other job compiles it.
+    - cargo clippy --workspace --features default,test-mode
 
 {{ range $flavor := (ds "flavors").flavors }}
 
 bottlecap ({{ $flavor.name }}):
   stage: compile
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:{{ $flavor.arch }}"]
   needs: []
   # This job sometimes times out on GitLab for unclear reasons.
@@ -62,6 +81,8 @@ bottlecap ({{ $flavor.name }}):
     max: 2
     when:
       - stuck_or_timeout_failure
+      # GitLab gives a job that exceeds `timeout` this reason, not the one above.
+      - job_execution_timeout
       - runner_system_failure
       - script_failure
   artifacts:
@@ -76,9 +97,85 @@ bottlecap ({{ $flavor.name }}):
   script:
     - .gitlab/scripts/compile_bottlecap.sh
 
+{{ if index $flavor "keep_symbols" }}
+# Per-commit release binaries for analysis. Runs on main and tags (manual elsewhere),
+# never blocks the pipeline. Bundles the shipped stripped binary from
+# `bottlecap ({{ $flavor.name }})` with a second compile that keeps the symbol table,
+# under one artifact named after the commit, kept for 90 days. The shipped layer does not change.
+#   latest main: $CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/main/raw/.binaries/bottlecap-{{ $flavor.suffix }}-unstripped?job=bottlecap+symbols+({{ $flavor.name }})
+bottlecap symbols ({{ $flavor.name }}):
+  stage: compile
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
+  tags: ["arch:{{ $flavor.arch }}"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      allow_failure: true
+    - if: '$CI_COMMIT_TAG'
+      allow_failure: true
+    - when: manual
+      allow_failure: true
+  needs:
+    - bottlecap ({{ $flavor.name }})
+  timeout: 20m
+  retry:
+    max: 2
+    when:
+      - stuck_or_timeout_failure
+      # GitLab gives a job that exceeds `timeout` this reason, not the one above.
+      - job_execution_timeout
+      - runner_system_failure
+  artifacts:
+    name: bottlecap-{{ $flavor.suffix }}-${CI_COMMIT_SHORT_SHA}
+    expire_in: 90 days
+    paths:
+      - .binaries/bottlecap-{{ $flavor.suffix }}
+      - .binaries/bottlecap-{{ $flavor.suffix }}-unstripped
+      - .binaries/bottlecap-{{ $flavor.suffix }}.build-info
+  variables:
+    ARCHITECTURE: {{ $flavor.arch }}
+    ALPINE: {{ $flavor.alpine }}
+    FIPS: {{ $flavor.fips }}
+    FILE_SUFFIX: {{ $flavor.suffix }}
+    KEEP_SYMBOLS: "1"
+  script:
+    - .gitlab/scripts/compile_bottlecap.sh
+    - printf 'commit=%s\nref=%s\npipeline=%s\njob=%s\n' "$CI_COMMIT_SHA" "$CI_COMMIT_REF_NAME" "$CI_PIPELINE_URL" "$CI_JOB_URL" > .binaries/bottlecap-{{ $flavor.suffix }}.build-info
+    - ls -la .binaries/
+    - echo "unstripped binary for ${CI_COMMIT_SHA}:" "${CI_JOB_URL}/artifacts/raw/.binaries/bottlecap-{{ $flavor.suffix }}-unstripped"
+
+# Size and ELF report of the compiled binary against the latest main build
+# (the `bottlecap symbols ({{ $flavor.name }})` artifact). Informational: it
+# never fails on a number; a growth over BINARY_SIZE_WARN_KIB prints a WARNING
+# line. Table in the job log and in .binary-report/report.md.
+binary report ({{ $flavor.name }}):
+  stage: build
+  # The CI image the cargo jobs use (Debian based: bash present, apt works).
+  image: ${CI_DOCKER_TARGET_IMAGE}:${CI_DOCKER_TARGET_VERSION}
+  tags: ["arch:amd64"]
+  needs:
+    - bottlecap ({{ $flavor.name }})
+  dependencies:
+    - bottlecap ({{ $flavor.name }})
+  allow_failure: true
+  timeout: 10m
+  variables:
+    FILE_SUFFIX: {{ $flavor.suffix }}
+    BINARY_SIZE_WARN_KIB: "256"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .binary-report/
+    reports:
+      metrics: .binary-report/metrics.txt
+  script:
+    - command -v python3 >/dev/null || (apt-get update && apt-get install -y --no-install-recommends python3)
+    - python3 -I .gitlab/scripts/binary_report.py --suffix "$FILE_SUFFIX"
+{{ end }}{{/* end keep_symbols */}}
+
 layer ({{ $flavor.name }}):
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:{{ $flavor.arch }}"]
   needs:
     - bottlecap ({{ $flavor.name }})
@@ -102,7 +199,7 @@ layer ({{ $flavor.name }}):
 
 check layer size ({{ $flavor.name }}):
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   needs:
     - layer ({{ $flavor.name }})
@@ -246,7 +343,7 @@ publish layer [self-monitoring] ({{ $flavor.name }}):
 {{ end }}  # end flavors
 
 {{ range $f := (ds "flavors").flavors }}
-{{ if and $f.needs_layer_publish (eq $f.arch "amd64") }}
+{{ if and $f.needs_layer_publish (eq $f.arch "amd64") (not $f.fips) }}
 {{- $dotenvE2E := printf "%s_sandbox_e2e.env" $f.suffix }}
 {{ with $environment := (ds "environments").environments.sandbox }}
 
@@ -279,6 +376,8 @@ publish layer e2e sandbox ({{ $f.name }}):
     REGION: {{ $e2e_region }}
     ADD_LAYER_VERSION_PERMISSIONS: {{ $environment.add_layer_version_permissions }}
     AUTOMATICALLY_BUMP_VERSION: {{ $environment.automatically_bump_version }}
+    # Adopt the version AWS assigns because concurrent pipelines make a predicted version stale
+    USE_AWS_ASSIGNED_VERSION: 1
     DOTENV: {{ $dotenvE2E }}
   before_script:
     - EXTERNAL_ID_NAME={{ $environment.external_id }} ROLE_TO_ASSUME={{ $environment.role_to_assume }} AWS_ACCOUNT={{ $environment.account }} source .gitlab/scripts/get_secrets.sh
@@ -304,7 +403,7 @@ e2e-test ({{ $f.name }}):
 
 e2e-test-status ({{ $f.name }}):
   stage: e2e
-  image: registry.ddbuild.io/images/docker:20.10-py3
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   timeout: 3h
   variables:
@@ -346,7 +445,7 @@ publish private images ({{ $multi_arch_image_flavor.name }}):
 image ({{ $multi_arch_image_flavor.name }}):
   stage: build
   tags: ["arch:amd64"]
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v.*/'
   needs:
@@ -363,27 +462,23 @@ image ({{ $multi_arch_image_flavor.name }}):
     - .gitlab/scripts/build_image.sh
 
 publish image ({{ $multi_arch_image_flavor.name }}):
+  extends: .dd-pkg-publish
   stage: publish
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v.*/'
   needs:
     - image ({{ $multi_arch_image_flavor.name }})
   when: manual
-  trigger:
-    project: DataDog/public-images
-    branch: main
-    strategy: depend
   variables:
     IMG_SOURCES: ${CI_DOCKER_TARGET_IMAGE}:v${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}{{ $multi_arch_image_flavor.suffix }}
     IMG_DESTINATIONS: lambda-extension:${VERSION}{{ $multi_arch_image_flavor.suffix }},lambda-extension:latest{{ $multi_arch_image_flavor.suffix }}
     IMG_REGISTRIES: public
-    IMG_SIGNING: false
 
 {{ end }} # end multi_arch_image_flavors
 
 layer bundle:
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   needs:
     {{ range (ds "flavors").flavors }}
@@ -405,7 +500,7 @@ layer bundle:
 
 signed layer bundle:
   stage: sign
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v.*/'
@@ -607,6 +702,11 @@ integration-suite:
           - {{ .name }}
         {{- end}}
   rules:
+    # Backend-delivery checks are known-flaky (large traces are intermittently
+    # dropped downstream after a successful send); keep failures visible but
+    # non-blocking until the backend issue is fixed.
+    - if: '$TEST_SUITE == "payload-size-e2e"'
+      allow_failure: true
     - when: on_success
   needs:
     - job: publish integration layer (arm64)
@@ -626,7 +726,7 @@ integration-suite:
     - build ruby lambdas
     - build go lambdas
   variables:
-    IDENTIFIER: ${CI_COMMIT_SHORT_SHA}
+    IDENTIFIER: it-${CI_COMMIT_SHORT_SHA}-${CI_JOB_ID}
     AWS_DEFAULT_REGION: us-east-1
     DD_SITE: datadoghq.com
   {{ with $environment := (ds "environments").environments.sandbox }}
@@ -649,7 +749,7 @@ integration-suite:
     - export CDK_DEFAULT_ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
     - export CDK_DEFAULT_REGION=us-east-1
     - npm run build
-    - npx cdk deploy "integ-${IDENTIFIER}-${TEST_SUITE}" --require-approval never --import-existing-resources
+    - npx cdk deploy "${IDENTIFIER}-${TEST_SUITE}" --require-approval never --import-existing-resources
     - echo "Running ${TEST_SUITE} integration tests with identifier ${IDENTIFIER}..."
     - export TEST_SUITE=${TEST_SUITE}
     - npx jest tests/${TEST_SUITE}.test.ts
@@ -658,7 +758,7 @@ integration-suite:
     - EXTERNAL_ID_NAME={{ $environment.external_id }} ROLE_TO_ASSUME={{ $environment.role_to_assume }} AWS_ACCOUNT={{ $environment.account }} source .gitlab/scripts/get_secrets.sh
     - echo "Destroying ${TEST_SUITE} CDK stack with identifier ${IDENTIFIER}..."
     - |
-      STACK_NAME="integ-${IDENTIFIER}-${TEST_SUITE}"
+      STACK_NAME="${IDENTIFIER}-${TEST_SUITE}"
 
       # Check if stack exists
       STACK_STATUS=$(aws cloudformation describe-stacks \

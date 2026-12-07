@@ -54,6 +54,49 @@ function formatDatadogError(error: unknown, query: string): string {
   return `Error (query: '${query}'): ${String(error)}`;
 }
 
+const MAX_RETRY_WAIT_MS = 5 * 60 * 1000;
+const DEFAULT_RETRY_AFTER_MS = 5000;
+const MAX_SINGLE_WAIT_MS = 60 * 1000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(error: AxiosError): number {
+  const headers = error.response?.headers ?? {};
+  const raw = headers['x-ratelimit-reset'] ?? headers['retry-after'];
+  const seconds = raw !== undefined ? Number(raw) : NaN;
+  const ms = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_RETRY_AFTER_MS;
+  return Math.min(ms, MAX_SINGLE_WAIT_MS);
+}
+
+async function requestWithRetry<T>(fn: () => Promise<T>, query: string): Promise<T> {
+  let waited = 0;
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    try {
+      return await fn();
+    } catch (error: unknown) {
+      const is429 = error instanceof AxiosError && error.response?.status === 429;
+      if (!is429) {
+        throw error;
+      }
+      const jitter = Math.floor(Math.random() * 1000);
+      const wait = parseRetryAfterMs(error as AxiosError) + jitter;
+      if (waited + wait > MAX_RETRY_WAIT_MS) {
+        throw error;
+      }
+      attempt += 1;
+      waited += wait;
+      console.warn(
+        `Datadog API 429 for '${query}'; retrying in ${wait}ms (attempt ${attempt}, total waited ${waited}ms)`,
+      );
+      await sleep(wait);
+    }
+  }
+}
+
 export interface DatadogTelemetry {
   threads: InvocationTracesLogs[][];  // [thread][invocation]
   metrics: EnhancedMetrics;
@@ -137,7 +180,7 @@ export async function getTraces(
   try {
     console.log(`Searching for traces: ${query}`);
 
-    const initialResponse = await datadogClient.post('/api/v2/spans/events/search', {
+    const initialResponse = await requestWithRetry(() => datadogClient.post('/api/v2/spans/events/search', {
       data: {
         type: 'search_request',
         attributes: {
@@ -152,7 +195,7 @@ export async function getTraces(
           sort: '-timestamp',
         },
       },
-    });
+    }), query);
 
     const initialSpans = initialResponse.data.data || [];
     console.log(`Found ${initialSpans.length} initial span(s)`);
@@ -169,12 +212,13 @@ export async function getTraces(
 
     const allSpans: any[] = [];
     for (const traceId of traceIds) {
-      const traceResponse = await datadogClient.post('/api/v2/spans/events/search', {
+      const traceQuery = `trace_id:${traceId}`;
+      const traceResponse = await requestWithRetry(() => datadogClient.post('/api/v2/spans/events/search', {
         data: {
           type: 'search_request',
           attributes: {
             filter: {
-              query: `trace_id:${traceId}`,
+              query: traceQuery,
               from: new Date(fromTime).toISOString(),
               to: new Date(toTime).toISOString(),
             },
@@ -183,7 +227,7 @@ export async function getTraces(
             },
           },
         },
-      });
+      }), traceQuery);
       const traceSpans = traceResponse.data.data || [];
       console.log(`Trace ${traceId}: ${traceSpans.length} spans`);
       allSpans.push(...traceSpans);
@@ -239,7 +283,7 @@ export async function getLogs(
   try {
     console.log(`Searching for logs: ${query}`);
 
-    const response = await datadogClient.post('/api/v2/logs/events/search', {
+    const response = await requestWithRetry(() => datadogClient.post('/api/v2/logs/events/search', {
       filter: {
         query: query,
         from: new Date(fromTime).toISOString(),
@@ -248,7 +292,7 @@ export async function getLogs(
       page: {
         limit: 1000,
       },
-    });
+    }), query);
 
     const rawLogs = response.data.data || [];
     console.log(`Found ${rawLogs.length} log(s)`);
@@ -309,13 +353,13 @@ export async function getMetricCount(
 
   console.log(`Querying metric count: ${query}`);
 
-  const response = await datadogClient.get('/api/v1/query', {
+  const response = await requestWithRetry(() => datadogClient.get('/api/v1/query', {
     params: {
       query,
       from: Math.floor(fromTime / 1000),
       to: Math.floor(toTime / 1000),
     },
-  });
+  }), query);
 
   const series = response.data.series || [];
   if (series.length === 0) {
@@ -324,6 +368,70 @@ export async function getMetricCount(
 
   const pointlist: [number, number][] = series[0].pointlist || [];
   return pointlist.reduce((acc, [, value]) => acc + (value || 0), 0);
+}
+
+/**
+ * Same as `getMetricCount`, but filtered by an additional tag (e.g. "durable_function:true").
+ * Used to check whether every emission of a metric over a window carried a given tag, by
+ * comparing against the untagged `getMetricCount` total for the same window.
+ */
+export async function getMetricCountWithTag(
+  metricName: string,
+  functionName: string,
+  tagFilter: string,
+  fromTime: number,
+  toTime: number,
+): Promise<number> {
+  const baseFunctionName = getServiceName(functionName).toLowerCase();
+  const query = `sum:${metricName}{functionname:${baseFunctionName},${tagFilter}}.as_count()`;
+
+  console.log(`Querying metric count with tag filter: ${query}`);
+
+  const response = await requestWithRetry(() => datadogClient.get('/api/v1/query', {
+    params: {
+      query,
+      from: Math.floor(fromTime / 1000),
+      to: Math.floor(toTime / 1000),
+    },
+  }), query);
+
+  const series = response.data.series || [];
+  if (series.length === 0) {
+    return 0;
+  }
+
+  const pointlist: [number, number][] = series[0].pointlist || [];
+  return pointlist.reduce((acc, [, value]) => acc + (value || 0), 0);
+}
+
+/**
+ * Sums a count metric for one service over the window. Metrics forwarded to the OTLP intake
+ * are tagged from their resource attributes, so they carry `service` rather than `functionname`.
+ */
+export async function getMetricCountByService(
+  metricName: string,
+  service: string,
+  fromTime: number,
+  toTime: number,
+  tagFilter?: string,
+): Promise<number> {
+  const filter = [`service:${service.toLowerCase()}`, tagFilter].filter(Boolean).join(',');
+  const query = `sum:${metricName}{${filter}}.as_count()`;
+
+  console.log(`Querying metric count: ${query}`);
+
+  const response = await requestWithRetry(() => datadogClient.get('/api/v1/query', {
+    params: {
+      query,
+      from: Math.floor(fromTime / 1000),
+      to: Math.floor(toTime / 1000),
+    },
+  }), query);
+
+  const series = response.data.series || [];
+  return series
+    .flatMap((s: any) => s.pointlist || [])
+    .reduce((acc: number, [, value]: [number, number]) => acc + (value || 0), 0);
 }
 
 async function getMetrics(
@@ -337,13 +445,13 @@ async function getMetrics(
 
   console.log(`Querying metrics: ${query}`);
 
-  const response = await datadogClient.get('/api/v1/query', {
+  const response = await requestWithRetry(() => datadogClient.get('/api/v1/query', {
     params: {
       query,
       from: Math.floor(fromTime / 1000),
       to: Math.floor(toTime / 1000),
     },
-  });
+  }), query);
 
   const series = response.data.series || [];
   console.log(`Found ${series.length} series for ${metricName}`);
@@ -375,6 +483,44 @@ export async function hasMetricWithTag(
 
   console.log(`Querying metric with tag filter: ${query}`);
 
+  const response = await requestWithRetry(() => datadogClient.get('/api/v1/query', {
+    params: {
+      query,
+      from: Math.floor(fromTime / 1000),
+      to: Math.floor(toTime / 1000),
+    },
+  }), query);
+
+  const series = response.data.series || [];
+  const hasData = series.some((s: any) => Array.isArray(s.pointlist) && s.pointlist.length > 0);
+  console.log(`Tag filter query returned ${series.length} series, hasData=${hasData}`);
+  return hasData;
+}
+
+/**
+ * Returns true if the DSM `data_streams.latency` metric reports data points for
+ * the given service (plus any optional edge tags) in the window.
+ *
+ * Data Streams Monitoring is powered by `data_streams.latency`, so the metric
+ * appearing for a service proves a DSM node was created for it. There is no
+ * documented public DSM API; per the DSM team this metric is the supported
+ * signal. `service` is always a tag; edge tags such as `type:sqs` or
+ * `topic:<name>` are best-effort and should be verified on first run.
+ *
+ * Note: DSM metrics are tagged by `service` (not `functionname`), which is why
+ * this does not reuse `hasMetricWithTag`.
+ */
+export async function hasDataStreamsLatency(
+  service: string,
+  extraTags: string[],
+  fromTime: number,
+  toTime: number,
+): Promise<boolean> {
+  const tags = [`service:${service.toLowerCase()}`, ...extraTags].join(',');
+  const query = `avg:data_streams.latency{${tags}}`;
+
+  console.log(`Querying DSM latency: ${query}`);
+
   const response = await datadogClient.get('/api/v1/query', {
     params: {
       query,
@@ -385,6 +531,6 @@ export async function hasMetricWithTag(
 
   const series = response.data.series || [];
   const hasData = series.some((s: any) => Array.isArray(s.pointlist) && s.pointlist.length > 0);
-  console.log(`Tag filter query returned ${series.length} series, hasData=${hasData}`);
+  console.log(`DSM latency query returned ${series.length} series, hasData=${hasData}`);
   return hasData;
 }
