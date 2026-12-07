@@ -538,6 +538,7 @@ dependencies = [
  "tonic-types",
  "tower",
  "tower-http",
+ "tower-service",
  "tracing",
  "tracing-core",
  "tracing-subscriber",
