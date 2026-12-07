@@ -81,7 +81,9 @@ fn parse_options() -> anyhow::Result<MockIntakeOptions> {
         port,
         request_summaries: true,
         fail_stats_first_n,
-        dump_dir: std::env::var_os("MOCK_INTAKE_DUMP_DIR").map(PathBuf::from),
+        dump_dir: std::env::var_os("MOCK_INTAKE_DUMP_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
         disable_captures: true,
     })
 }
@@ -109,6 +111,17 @@ mod tests {
             jail.clear_env();
             let options = parse_options().expect("default options should parse");
             assert!(options.disable_captures);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn empty_dump_dir_is_unset() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("MOCK_INTAKE_DUMP_DIR", "");
+            let options = parse_options().expect("empty dump directory should parse");
+            assert!(options.dump_dir.is_none());
             Ok(())
         });
     }
