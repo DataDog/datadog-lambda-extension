@@ -11,8 +11,7 @@
 
 //! With `DD_PROXY_HTTPS` set to a CONNECT proxy and `DD_TLS_CERT_FILE` holding the CA
 //! that signed the intake's certificate, a trace reaches the intake through the tunnel.
-//! The handshake inside the tunnel must trust that CA, as the TLS-intercepting proxies
-//! some customers run in front of Datadog require.
+//! The handshake inside the tunnel must trust that CA, as a TLS-intercepting proxy requires.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -69,8 +68,10 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
 
 /// An HTTPS endpoint presenting the private-CA leaf for `localhost`. It decrypts and
 /// relays to `intake`, the plain-HTTP fault intake, which records and decodes the
-/// requests. Returns the port.
-async fn tls_front(intake: SocketAddr) -> u16 {
+/// requests. Returns the port and the first request line of every connection, read after
+/// the TLS handshake, so a test can check the request target the client serialized
+/// inside the tunnel.
+async fn tls_front(intake: SocketAddr) -> (u16, Arc<Mutex<Vec<String>>>) {
     #[cfg(feature = "fips")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     #[cfg(not(feature = "fips"))]
@@ -90,12 +91,15 @@ async fn tls_front(intake: SocketAddr) -> u16 {
         .await
         .expect("bind tls front");
     let port = listener.local_addr().expect("addr").port();
+    let request_lines = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&request_lines);
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else {
                 return;
             };
             let acceptor = acceptor.clone();
+            let recorded = Arc::clone(&recorded);
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(sock).await else {
                     return;
@@ -103,11 +107,40 @@ async fn tls_front(intake: SocketAddr) -> u16 {
                 let Ok(mut plain) = TcpStream::connect(intake).await else {
                     return;
                 };
+                // Read until the request line is complete: a single read can return a partial
+                // line. Read errors and early closes are recorded so the test reports them.
+                let mut first = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !first.windows(2).any(|w| w == b"\r\n") {
+                    match tls.read(&mut chunk).await {
+                        Ok(0) => {
+                            recorded
+                                .lock()
+                                .expect("lines lock")
+                                .push("<closed before the request line>".to_string());
+                            return;
+                        }
+                        Ok(n) => first.extend_from_slice(&chunk[..n]),
+                        Err(e) => {
+                            recorded
+                                .lock()
+                                .expect("lines lock")
+                                .push(format!("<read error: {e}>"));
+                            return;
+                        }
+                    }
+                }
+                if let Some(line) = String::from_utf8_lossy(&first).lines().next() {
+                    recorded.lock().expect("lines lock").push(line.to_string());
+                }
+                if plain.write_all(&first).await.is_err() {
+                    return;
+                }
                 let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
             });
         }
     });
-    port
+    (port, request_lines)
 }
 
 /// A CONNECT proxy that tunnels only to `127.0.0.1:allowed_port` and answers `403` to any
@@ -175,7 +208,7 @@ async fn connect_proxy(allowed_port: u16) -> ConnectProxy {
 async fn trace_reaches_private_ca_intake_through_connect_proxy() {
     const TRACE_ID: u64 = 7;
     let s = Scenario::start(FaultMode::Ok).await;
-    let front = tls_front(s.intake.addr).await;
+    let (front, request_lines) = tls_front(s.intake.addr).await;
     let proxy = connect_proxy(front).await;
     let ca_dir = tempfile::tempdir().expect("tempdir");
     let ca_path = ca_dir.path().join("ca.pem");
@@ -222,7 +255,27 @@ async fn trace_reaches_private_ca_intake_through_connect_proxy() {
         .await;
     let released = s.api.wait_for_next_calls(2, deadline).await;
     let targets = proxy.targets.lock().unwrap().clone();
+    let request_lines = request_lines.lock().unwrap().clone();
     s.shutdown_cleanly(&mut bc).await;
+
+    // Inside the CONNECT tunnel the request target must be origin-form (`POST /path`), not
+    // absolute-form (`POST https://host/path`), which is meant for talking to a proxy. Check
+    // the bytes written to the wire, not the URI handed to the request builder.
+    let trace_lines: Vec<&String> = request_lines
+        .iter()
+        .filter(|l| l.contains(TRACES_PATH))
+        .collect();
+    assert!(
+        !trace_lines.is_empty(),
+        "no trace request line was seen inside the tunnel. Lines: {request_lines:?}"
+    );
+    for line in &trace_lines {
+        assert_eq!(
+            line.as_str(),
+            format!("POST {TRACES_PATH} HTTP/1.1"),
+            "trace request inside the CONNECT tunnel must use origin-form, not absolute-form"
+        );
+    }
 
     assert!(
         delivered,
