@@ -8,11 +8,36 @@ The Datadog Lambda Extension ("Bottlecap") is an AWS Lambda Extension written in
 
 ## Common Commands
 
-All Rust code lives under `bottlecap/`. Run these from that directory unless noted.
+All Rust code lives under `bottlecap/`. Run these from that directory unless noted. CI runs the same commands (`.github/workflows/rs_ci.yml`).
+
+- Build: `cargo build`
+- Test: `cargo nextest run --workspace`
+- Lint: `cargo clippy --workspace --all-targets --features default`. CI also runs it with `--features default,test-mode` and with `--no-default-features --features fips`.
+- Format: `cargo fmt --all -- --check`
+
+## Testing
+
+- Unit tests live next to the code. Integration tests are in `bottlecap/tests/`.
+- Process-level tests run the real binary against a fake Lambda API and an intake that fails on demand. Read `bottlecap/tests/HARNESS.md` before you add or change one. Each reliability fix should come with one of these tests.
+- Shared test inputs (telemetry batches, logs, traces, metrics, trigger events) are in `bottlecap/tests/fixtures/`. See `bottlecap/tests/fixtures/README.md`.
+
+## Where New Code Goes
+
+The `serverless-components` repo (https://github.com/DataDog/serverless-components) holds Rust crates that this extension and the Azure and Google Cloud Platform (GCP) serverless agents share, for example `dogstatsd`, `datadog-fips` and `datadog-agent-config`.
+
+- Before you add a new functionality, check whether `serverless-components` already has it. If it does, use it from there.
+- If it does not, decide whether other serverless agents can also use the code. If they can, add it to `serverless-components`, not to this repo.
+- If the decision is not clear, tell the engineer to speak with the Serverless Azure and GCP team. Do the same if you must change an existing crate in `serverless-components`.
+
+## Code Style
+
+- Do not be overly defensive and add unnecessary checks or tests unless you have a good reason.
+- Keep comments concise. Do not explain the history of a change or reference past code unless necessary.
 
 ## Pull Requests
 
 - When creating a PR, follow the PR template at `.github/pull_request_template.md`.
+- Try to keep PRs small to make review easier: usually no more than 300 lines of core code, excluding tests, dependency updates, and other generated changes.
 - When making a change on a PR, update the PR title and summary if necessary.
 - When reviewing a PR, make sure the PR summary accurately describes the code changes.
 
@@ -66,3 +91,15 @@ Event sources
 | `appsec/` | Application Security Monitoring |
 | `tags/` | Tag extraction and propagation |
 | `fips/` | FIPS mode cryptography support |
+
+## Gotchas
+
+### Be careful adding logs inside the logs pipeline
+
+The extension re-ingests its own stdout/stderr as logs, so a line logged while handling a log
+(in `logs/` — processor, agent, flusher) feeds back through the same pipeline. In a
+per-log-line hot path this self-amplifies into a flood of both CloudWatch and Datadog logs,
+worst at `DD_LOG_LEVEL=debug`.
+
+Avoid logging in this area unless necessary; prefer a temporary instrumented build, or surface
+signal via a metric instead.

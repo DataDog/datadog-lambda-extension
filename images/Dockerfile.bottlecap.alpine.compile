@@ -22,6 +22,10 @@ RUN set -euo pipefail && \
                  -y
 ENV PATH="${PATH}:/root/.cargo/bin"
 
+# `cargo auditable` embeds the list of linked crates in the binary, so scanners
+# can enumerate the dependencies of the shipped artifact.
+RUN cargo install cargo-auditable --locked --version 0.7.6
+
 # Build the binary
 ENV RUSTFLAGS="-Cpanic=abort"
 
@@ -29,7 +33,9 @@ WORKDIR /tmp/dd/bottlecap
 RUN --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=bind,source=.,target=/tmp/dd,rw \
-    --mount=type=cache,target=/tmp/dd/bottlecap/target \
+    # sharing=private gives each concurrent build its own target cache instead of
+    # blocking on cargo's build-directory lock while waiting for a shared mount
+    --mount=type=cache,sharing=private,target=/tmp/dd/bottlecap/target \
     if [ "${FIPS}" = "1" ]; then \
         export FEATURES=fips; \
         if [ "${PLATFORM}" = "aarch64" ]; then \
@@ -47,7 +53,7 @@ RUN --mount=type=cache,target=/root/.cargo/git \
     # -Ctarget-feature=-crt-static so that it is capable of dynamically loading
     # libclang; while still building bottlecap with a static CRT.
     RUSTC_WRAPPER=/tmp/dd/.cargo/musl.rustc-wrapper \
-    cargo +stable build --verbose --locked --no-default-features \
+    cargo +stable auditable build --verbose --locked --no-default-features \
         --features="${FEATURES}" \
         --profile="${PROFILE:-release}" && \
     mkdir -p /tmp/out && \
