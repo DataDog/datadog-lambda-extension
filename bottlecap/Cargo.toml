@@ -100,10 +100,6 @@ datadog-protos = { version = "0.1.0", default-features = false, git = "https://g
 libdd-capabilities = "4.0.1"
 libdd-common = { version = "10.0.0", default-features = false }
 libdd-trace-protobuf = "5.1.1"
-# Shared mock APM intake crate from serverless-components, linked only by the
-# standalone mock-intake binary behind the `mock-intake` feature. The APM /
-# DSM integration tests consume it as an ungated dev-dependency below.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", optional = true }
 libdd-trace-utils = { version = "16.0.0", default-features = false, features = ["mini_agent"] }
 libdd-trace-normalization = "4.3.1"
 libdd-trace-obfuscation = { version = "12.0.0", default-features = false }
@@ -114,6 +110,10 @@ datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev =
 datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
 datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
 datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
+# Shared mock APM intake crate from serverless-components, linked only by the
+# standalone mock-intake binary behind the `mock-intake` feature. The APM /
+# DSM integration tests consume it as an ungated dev-dependency below.
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", optional = true }
 libddwaf = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["serde"] }
 # Enables the crypto provider libddwaf-sys needs to download prebuilt WAF binaries.
 libddwaf-sys = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["aws-lc-rs"] }
