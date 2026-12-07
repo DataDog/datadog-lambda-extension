@@ -3726,27 +3726,29 @@ mod tests {
         }
     }
 
-    /// The order in which one request's events reach the processor. The main loop handles
-    /// telemetry while it waits for its `/next` response, so `PlatformStart`, and even
-    /// `PlatformRuntimeDone`, can reach the processor before the Invoke event.
+    /// An event that reaches the processor during one API Gateway request. The main loop handles
+    /// telemetry while it waits for its `/next` response, so `PlatformStart` and
+    /// `PlatformRuntimeDone` can arrive before the Invoke event, and the tracer's calls can arrive
+    /// before either.
     #[derive(Clone, Copy, Debug)]
-    enum EventOrder {
-        /// Invoke, then `PlatformStart`.
-        InvokeFirst,
-        /// `PlatformStart`, then Invoke.
-        PlatformStartFirst,
-        /// `PlatformStart`, start-invocation, end-invocation and `PlatformRuntimeDone`, then Invoke.
-        InvokeLast,
+    enum Event {
+        /// The Invoke event from `/next`.
+        Invoke,
+        /// `platform.start`, 28 ms after API Gateway received the request.
+        PlatformStart,
+        /// The tracer's start-invocation call, with the API Gateway event.
+        TracerStart,
+        /// The tracer's end-invocation call.
+        TracerEnd,
+        /// `platform.runtimeDone`, after the function ran for 53 ms. The spans are sent here.
+        RuntimeDone,
     }
 
-    /// Sends one API Gateway request through the processor with its events in the given order,
-    /// and returns the spans sent as (name, start, duration). Without `request_id_header`, the
-    /// tracer's start-invocation and end-invocation calls are paired by order, as for older
+    /// Sends one API Gateway request's events to the processor in the given order, and returns
+    /// each span sent as "name start..end ms", in ms after API Gateway received the request.
+    /// Without `tracer_sends_request_id`, the tracer's calls are paired by order, as for older
     /// tracers.
-    async fn run_one_request(
-        order: EventOrder,
-        request_id_header: bool,
-    ) -> Vec<(String, i64, i64)> {
+    async fn replay(events: &[Event], tracer_sends_request_id: bool) -> Vec<String> {
         #[cfg(not(feature = "fips"))]
         let _ = rustls::crypto::ring::default_provider().install_default();
         #[cfg(feature = "fips")]
@@ -3765,58 +3767,58 @@ mod tests {
         ));
         let (trace_sender, mut trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
 
-        let api_gateway_request_ms: i64 = 1_800_000_000_000;
-        let platform_start =
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(api_gateway_request_ms + 28)
-                .expect("valid timestamp");
+        let request_ms: i64 = 1_800_000_000_000;
         let request_id = String::from("req-A");
-        let header_request_id = request_id_header.then(|| request_id.clone());
-
-        match order {
-            EventOrder::InvokeFirst => {
-                p.on_invoke_event(request_id.clone());
-                p.on_platform_start(request_id.clone(), platform_start);
+        let header_request_id = tracer_sends_request_id.then(|| request_id.clone());
+        for event in events {
+            match event {
+                Event::Invoke => p.on_invoke_event(request_id.clone()),
+                Event::PlatformStart => p.on_platform_start(
+                    request_id.clone(),
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(request_ms + 28)
+                        .expect("valid timestamp"),
+                ),
+                Event::TracerStart => {
+                    let api_gateway_event =
+                        crate::lifecycle::invocation::triggers::test_utils::read_json_file(
+                            "api_gateway_rest_event.json",
+                        )
+                        .replace("1583349317135", &request_ms.to_string());
+                    p.on_universal_instrumentation_start(
+                        HashMap::new(),
+                        serde_json::from_str(&api_gateway_event).expect("valid json"),
+                        header_request_id.clone(),
+                    );
+                }
+                Event::TracerEnd => p.on_universal_instrumentation_end(
+                    HashMap::from([
+                        ("x-datadog-trace-id".to_string(), "1".to_string()),
+                        ("x-datadog-parent-id".to_string(), "0".to_string()),
+                        ("x-datadog-span-id".to_string(), "2".to_string()),
+                        ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+                    ]),
+                    json!({"statusCode": 200}),
+                    header_request_id.clone(),
+                ),
+                Event::RuntimeDone => {
+                    p.on_platform_runtime_done(
+                        &request_id,
+                        RuntimeDoneMetrics {
+                            duration_ms: 53.0,
+                            produced_bytes: None,
+                        },
+                        Status::Success,
+                        None,
+                        Arc::clone(&tags_provider),
+                        Arc::clone(&trace_sender),
+                        request_ms / 1000,
+                    )
+                    .await;
+                }
             }
-            EventOrder::PlatformStartFirst => {
-                p.on_platform_start(request_id.clone(), platform_start);
-                p.on_invoke_event(request_id.clone());
-            }
-            EventOrder::InvokeLast => p.on_platform_start(request_id.clone(), platform_start),
         }
 
-        let raw = crate::lifecycle::invocation::triggers::test_utils::read_json_file(
-            "api_gateway_rest_event.json",
-        )
-        .replace("1583349317135", &api_gateway_request_ms.to_string());
-        let payload: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
-        p.on_universal_instrumentation_start(HashMap::new(), payload, header_request_id.clone());
-        p.on_universal_instrumentation_end(
-            HashMap::from([
-                ("x-datadog-trace-id".to_string(), "1".to_string()),
-                ("x-datadog-parent-id".to_string(), "0".to_string()),
-                ("x-datadog-span-id".to_string(), "2".to_string()),
-                ("x-datadog-sampling-priority".to_string(), "1".to_string()),
-            ]),
-            json!({"statusCode": 200}),
-            header_request_id,
-        );
-        p.on_platform_runtime_done(
-            &request_id,
-            RuntimeDoneMetrics {
-                duration_ms: 53.0,
-                produced_bytes: None,
-            },
-            Status::Success,
-            None,
-            tags_provider,
-            trace_sender,
-            api_gateway_request_ms / 1000,
-        )
-        .await;
-        if matches!(order, EventOrder::InvokeLast) {
-            p.on_invoke_event(request_id.clone());
-        }
-
+        let ms_after_request = |ns: i64| ns / 1_000_000 - request_ms;
         let mut spans = Vec::new();
         while let Ok(info) = trace_rx.try_recv() {
             let send_data = info.builder.build();
@@ -3830,80 +3832,74 @@ mod tests {
                 .flat_map(|p| &p.chunks)
                 .flat_map(|c| &c.spans)
             {
-                spans.push((s.name.clone(), s.start, s.duration));
+                spans.push(format!(
+                    "{} {}..{} ms",
+                    s.name,
+                    ms_after_request(s.start),
+                    ms_after_request(s.start + s.duration)
+                ));
             }
         }
         spans.sort();
         spans
     }
 
-    // Every order sends the same spans: the `aws.lambda` span starts at `PlatformStart`, 28 ms
-    // after the API Gateway request, and runs 53 ms, and the inferred API Gateway span runs from
-    // the request to the end of the invocation.
     #[tokio::test]
-    async fn test_every_event_order_sends_the_same_spans() {
-        let expected: Vec<(String, i64, i64)> = vec![
-            (
-                "aws.apigateway".to_string(),
-                1_800_000_000_000_000_000,
-                81_000_000,
-            ),
-            (
-                "aws.lambda".to_string(),
-                1_800_000_000_028_000_000,
-                53_000_000,
-            ),
-        ];
-        for order in [
-            EventOrder::InvokeFirst,
-            EventOrder::PlatformStartFirst,
-            EventOrder::InvokeLast,
+    async fn test_span_times_are_the_same_in_every_event_order() {
+        use Event::*;
+        for events in [
+            [Invoke, PlatformStart, TracerStart, TracerEnd, RuntimeDone],
+            [PlatformStart, Invoke, TracerStart, TracerEnd, RuntimeDone],
+            [PlatformStart, TracerStart, TracerEnd, RuntimeDone, Invoke],
+            [TracerStart, PlatformStart, Invoke, TracerEnd, RuntimeDone],
         ] {
-            for request_id_header in [true, false] {
+            for tracer_sends_request_id in [true, false] {
+                // Each span's start and end, in ms after API Gateway received the request. The
+                // Lambda span starts at `PlatformStart` and runs 53 ms; the API Gateway span ends
+                // with it.
                 assert_eq!(
-                    run_one_request(order, request_id_header).await,
-                    expected,
-                    "order {order:?}, request_id_header {request_id_header}"
+                    replay(&events, tracer_sends_request_id).await,
+                    ["aws.apigateway 0..81 ms", "aws.lambda 28..81 ms"],
+                    "{events:?}, tracer_sends_request_id: {tracer_sends_request_id}"
                 );
             }
         }
     }
 
-    // Whichever of Invoke and `PlatformStart` is processed first sets up the invocation, and
-    // the other one must not repeat it, so the invocation is counted once.
+    // Whichever of Invoke and `PlatformStart` comes second must not set up the invocation again,
+    // so the invocation is counted once.
     #[tokio::test]
-    async fn test_invocation_metric_counted_once_in_either_order() {
-        for platform_start_first in [false, true] {
-            let mut p = setup();
-            // Resolves the cold start hold-back, so the setup emits the metric right away.
-            p.on_platform_init_start(Utc::now(), None);
+    async fn test_invocation_counted_once_in_either_order() {
+        // Each processor gets `platform.initStart` first, so the cold start count isn't held back.
+        let mut invoke_first = setup();
+        invoke_first.on_platform_init_start(Utc::now(), None);
+        invoke_first.on_invoke_event("req-A".to_string());
+        invoke_first.on_platform_start("req-A".to_string(), Utc::now());
+        assert_eq!(invocations_counted(&invoke_first).await, 1);
 
-            let request_id = String::from("req-A");
-            if platform_start_first {
-                p.on_platform_start(request_id.clone(), Utc::now());
-                p.on_invoke_event(request_id.clone());
-            } else {
-                p.on_invoke_event(request_id.clone());
-                p.on_platform_start(request_id.clone(), Utc::now());
-            }
+        let mut platform_start_first = setup();
+        platform_start_first.on_platform_init_start(Utc::now(), None);
+        platform_start_first.on_platform_start("req-A".to_string(), Utc::now());
+        platform_start_first.on_invoke_event("req-A".to_string());
+        assert_eq!(invocations_counted(&platform_start_first).await, 1);
+    }
 
-            // Count every invocation sample, whatever its tags or time bucket.
-            let flushed = p.enhanced_metrics.aggr_handle.flush().await.unwrap();
-            let count: i64 = flushed
-                .distributions
-                .iter()
-                .flat_map(|payload| &payload.sketches)
-                .filter(|sketch| {
-                    &*sketch.metric == crate::metrics::enhanced::constants::INVOCATIONS_METRIC
-                })
-                .flat_map(|sketch| &sketch.dogsketches)
-                .map(|dogsketch| dogsketch.cnt)
-                .sum();
-            assert_eq!(
-                count, 1,
-                "expected 1 invocation (platform_start_first: {platform_start_first})"
-            );
-        }
+    /// The number of invocations counted in `aws.lambda.enhanced.invocations`.
+    async fn invocations_counted(p: &Processor) -> i64 {
+        p.enhanced_metrics
+            .aggr_handle
+            .flush()
+            .await
+            .unwrap()
+            .distributions
+            .iter()
+            .flat_map(|payload| &payload.sketches)
+            .filter(|sketch| {
+                &*sketch.metric == crate::metrics::enhanced::constants::INVOCATIONS_METRIC
+            })
+            .flat_map(|sketch| &sketch.dogsketches)
+            .map(|dogsketch| dogsketch.cnt)
+            .sum()
     }
 
     // Managed Instance mode has no Invoke event: `PlatformStart` sets up each invocation, and
