@@ -13,6 +13,8 @@ __pycache__
 local_tests/datadog-agent
 bottlecap/target
 bottlecap/proptest-regressions
+# scripts/dev/worktree.sh default location
+.worktrees
 
 integration-tests/cdk.context.json
 
