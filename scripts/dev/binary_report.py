@@ -35,7 +35,9 @@ C_HINTS = [
 ]
 # Legacy Rust symbols end in a 17h<16 hex>E hash segment, optionally followed by a .llvm.N style suffix; C++ ones do not.
 LEGACY_RUST = re.compile(r"17h[0-9a-f]{16}E(?:\.|$)")
-V0_CRATE = re.compile(r"^_R(?:[A-Za-z]|s[0-9A-Za-z]*_)*?C(?:s[0-9A-Za-z]*_)?(\d+)(.*)$")
+# `s` only starts a disambiguator (`s<base62>_`) in v0 mangling, so the one-letter branch
+# leaves it out: two branches that both match `s` backtrack exponentially (CodeQL).
+V0_CRATE = re.compile(r"^_R(?:[A-Za-rt-z]|s[0-9A-Za-z]*_)*?C(?:s[0-9A-Za-z]*_)?(\d+)(.*)$")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
