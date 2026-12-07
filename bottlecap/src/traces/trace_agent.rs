@@ -10,12 +10,14 @@ use axum::{
 };
 use serde_json::json;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{
     Mutex,
     mpsc::{self, Receiver, Sender},
+    oneshot,
 };
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -32,6 +34,7 @@ use crate::{
     tags::{self, provider},
     traces::{
         INVOCATION_SPAN_RESOURCE,
+        passthrough::Passthrough,
         proxy_aggregator::{self, ProxyRequest},
         span_dedup::DedupKey,
         span_dedup_service::DedupHandle,
@@ -49,7 +52,10 @@ use libdd_trace_utils::trace_utils::{self};
 
 use crate::traces::stats_concentrator_service::StatsConcentratorHandle;
 
-const TRACE_AGENT_PORT: usize = 8126;
+/// Default TCP port the trace agent listener binds to on 127.0.0.1.
+pub const TRACE_AGENT_PORT: usize = 8126;
+/// Listen backlog; the kernel caps it at `net.core.somaxconn`.
+const LISTEN_BACKLOG: u32 = 1024;
 
 // Agent endpoints
 const V4_TRACE_ENDPOINT_PATH: &str = "/v0.4/traces";
@@ -61,6 +67,11 @@ const LLM_OBS_EVAL_METRIC_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/intake/llm-ob
 const LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2: &str =
     "/evp_proxy/v2/api/intake/llm-obs/v2/eval-metric";
 const LLM_OBS_SPANS_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/llmobs";
+// Agentless flag discovery and Java/Go LLM Obs find the EVP proxy by this base path
+// in /info; dd-trace-java and dd-trace-go LLM Obs also need the trailing slash.
+const EVP_PROXY_V2_BASE_PATH: &str = "/evp_proxy/v2/";
+const FFE_FLAG_EVALUATION_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/flagevaluation";
+const FFE_EXPOSURES_ENDPOINT_PATH: &str = "/evp_proxy/v2/api/v2/exposures";
 const INFO_ENDPOINT_PATH: &str = "/info";
 const V1_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v1/input";
 const V2_DEBUGGER_ENDPOINT_PATH: &str = "/debugger/v2/input";
@@ -70,6 +81,8 @@ const INSTRUMENTATION_ENDPOINT_PATH: &str = "/telemetry/proxy/api/v2/apmtelemetr
 // Intake endpoints
 const DSM_INTAKE_PATH: &str = "/api/v0.1/pipeline_stats";
 const LLM_OBS_SPANS_INTAKE_PATH: &str = "/api/v2/llmobs";
+const FFE_FLAG_EVALUATION_INTAKE_PATH: &str = "/api/v2/flagevaluation";
+const FFE_EXPOSURES_INTAKE_PATH: &str = "/api/v2/exposures";
 const LLM_OBS_EVAL_METRIC_INTAKE_PATH: &str = "/api/intake/llm-obs/v1/eval-metric";
 const LLM_OBS_EVAL_METRIC_INTAKE_PATH_V2: &str = "/api/intake/llm-obs/v2/eval-metric";
 const PROFILING_INTAKE_PATH: &str = "/api/v2/profile";
@@ -79,8 +92,11 @@ const INSTRUMENTATION_INTAKE_PATH: &str = "/api/v2/apmtelemetry";
 
 const TRACER_PAYLOAD_CHANNEL_BUFFER_SIZE: usize = 10;
 const STATS_PAYLOAD_CHANNEL_BUFFER_SIZE: usize = 10;
+const BARRIER_CHANNEL_BUFFER_SIZE: usize = 1;
 pub const TRACE_REQUEST_BODY_LIMIT: usize = 50 * 1024 * 1024;
 pub const DEFAULT_REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Tracers send EVP batches of about 5 MiB at most; the Agent's EVP proxy accepts 10 MiB.
+const EVP_PROXY_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
 pub const MAX_CONTENT_LENGTH: usize = 50 * 1024 * 1024;
 const LAMBDA_LOAD_SPAN: &str = "aws.lambda.load";
 
@@ -105,6 +121,124 @@ pub struct ProxyState {
     pub proxy_aggregator: Arc<Mutex<proxy_aggregator::Aggregator>>,
 }
 
+/// Extension seam for the [`TraceAgent`] HTTP router. Implementors receive
+/// the fully-assembled production router and return it with any additional
+/// routes merged in. Used to attach optional routes (for example, a
+/// deterministic drain endpoint) without adding a dedicated field per
+/// route to [`TraceAgent`].
+///
+/// Returning `Err` propagates out of [`TraceAgent::start_with_listener`]
+/// (and [`TraceAgent::start`]), aborting the HTTP listener task. Note that
+/// the production convenience entry point
+/// [`crate::startup::start_trace_agent`] spawns `start_with_listener` and
+/// only logs its error; the surrounding pipeline does not observe the
+/// failure. Callers that need to react to startup errors must use
+/// [`crate::startup::build_trace_agent`] and spawn the agent themselves.
+///
+/// Note that a path collision is not an `Err`: `Router::merge` panics when
+/// both routers define the same path, so a colliding extension aborts the
+/// process rather than returning an error through this trait.
+///
+/// Implementors that carry state must call `.with_state(...)` on their
+/// sub-router before merging, because `Router::merge` requires both
+/// routers to share the same state type.
+///
+/// Extension routes are merged *after* the per-router
+/// `RequestBodyLimitLayer`s and sit under the outer
+/// `DefaultBodyLimit::disable()`, so they have no request body limit at all.
+/// An extension route that reads a body should layer its own
+/// `RequestBodyLimitLayer` on its sub-router.
+pub trait RouterExtension: Send + Sync {
+    fn extend(&self, router: Router) -> Result<Router, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Barrier over the forwarder tasks that move accepted payloads from the
+/// request handlers into the trace and stats aggregators.
+///
+/// The handlers only `await` the hand-off into an intermediate channel, so a
+/// request can return `200` while its payload is still queued. [`wait`]
+/// returns once every payload enqueued before the call has reached its
+/// aggregator, which makes a flush issued afterwards observe it.
+///
+/// Each forwarder acknowledges the barrier only when its payload channel is
+/// empty. Sustained ingest can therefore keep [`wait`] pending indefinitely;
+/// callers must let ingest go quiet or bound the wait with a timeout.
+///
+/// A forwarder task exits once its payload channel closes, which happens as
+/// soon as the last payload sender is dropped: the [`TraceAgent`] itself holds
+/// two of them, so it drops them when its listener task finishes. The barrier
+/// therefore keeps a payload sender of its own for each forwarder, so any live
+/// `IngestBarrier` keeps both forwarders running and an `Err` from [`wait`]
+/// means a forwarder actually died rather than exited after draining.
+///
+/// [`wait`]: IngestBarrier::wait
+#[derive(Clone, Debug)]
+pub struct IngestBarrier {
+    trace_tx: Sender<oneshot::Sender<()>>,
+    stats_tx: Sender<oneshot::Sender<()>>,
+    /// Keep-alives only; never sent on. See the note above.
+    _trace_forwarder_keepalive: Sender<SendDataBuilderInfo>,
+    _stats_forwarder_keepalive: Sender<pb::ClientStatsPayload>,
+}
+
+/// A forwarder task ended without acknowledging the barrier, so payloads its
+/// handlers had already accepted never reached the aggregator.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("ingest forwarder stopped before draining accepted payloads")]
+pub struct IngestBarrierError;
+
+/// Drives a forwarder task: moves payloads from `rx` into `on_payload`, and
+/// acknowledges [`IngestBarrier`] requests on iterations where `rx` is empty.
+/// Exits when `rx` closes or `on_payload` reports the payload was lost.
+async fn run_forwarder<T, F, Fut>(
+    mut rx: Receiver<T>,
+    mut barrier_rx: Receiver<oneshot::Sender<()>>,
+    mut on_payload: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    loop {
+        tokio::select! {
+            biased;
+            payload = rx.recv() => {
+                let Some(payload) = payload else { break };
+                if !on_payload(payload).await {
+                    break;
+                }
+            }
+            // Reached only on an iteration where the payload channel is
+            // empty, so everything queued before the barrier request is
+            // already in the aggregator. See [`IngestBarrier`].
+            Some(ack) = barrier_rx.recv() => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+impl IngestBarrier {
+    pub async fn wait(&self) -> Result<(), IngestBarrierError> {
+        tokio::try_join!(
+            Self::wait_for(&self.trace_tx),
+            Self::wait_for(&self.stats_tx)
+        )?;
+        Ok(())
+    }
+
+    /// Each forwarder task selects on its payload channel before its barrier
+    /// channel, so an acknowledgement can only be sent on an iteration where
+    /// the payload channel was empty.
+    async fn wait_for(tx: &Sender<oneshot::Sender<()>>) -> Result<(), IngestBarrierError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        // Both a closed channel and a dropped acknowledgement mean the
+        // forwarder task is gone. Anything still queued ahead of it is lost,
+        // not drained, so this is a failure rather than an early success.
+        tx.send(ack_tx).await.map_err(|_| IngestBarrierError)?;
+        ack_rx.await.map_err(|_| IngestBarrierError)
+    }
+}
+
 pub struct TraceAgent {
     pub config: Arc<config::Config>,
     pub trace_processor: Arc<dyn trace_processor::TraceProcessor + Send + Sync>,
@@ -116,8 +250,19 @@ pub struct TraceAgent {
     appsec_processor: Option<AppSecProcessor>,
     shutdown_token: CancellationToken,
     tx: Sender<SendDataBuilderInfo>,
+    stats_tx: Sender<pb::ClientStatsPayload>,
+    ingest_barrier: IngestBarrier,
     stats_concentrator: StatsConcentratorHandle,
     span_deduper: DedupHandle,
+    /// `None` when the caller wants no extra routes. See
+    /// [`TraceAgent::with_router_extension`].
+    router_extension: Option<Arc<dyn RouterExtension>>,
+    /// `None` when the caller wants the default port. See
+    /// [`TraceAgent::with_receiver_port`].
+    receiver_port: Option<u16>,
+    /// Routes forwarded to Datadog with the API key. See
+    /// [`TraceAgent::with_passthrough`].
+    passthrough: Option<Passthrough>,
 }
 
 #[derive(Clone, Copy)]
@@ -145,17 +290,54 @@ impl TraceAgent {
         // Set up a channel to send processed traces to our trace aggregator. tx is passed through each
         // endpoint_handler to the trace processor, which uses it to send de-serialized
         // processed trace payloads to our trace aggregator.
-        let (trace_tx, mut trace_rx): (Sender<SendDataBuilderInfo>, Receiver<SendDataBuilderInfo>) =
+        let (trace_tx, trace_rx): (Sender<SendDataBuilderInfo>, Receiver<SendDataBuilderInfo>) =
             mpsc::channel(TRACER_PAYLOAD_CHANNEL_BUFFER_SIZE);
+        let (trace_barrier_tx, trace_barrier_rx) =
+            mpsc::channel::<oneshot::Sender<()>>(BARRIER_CHANNEL_BUFFER_SIZE);
 
         // Start the trace aggregator, which receives and buffers trace payloads to be consumed by the trace flusher.
-        tokio::spawn(async move {
-            while let Some(tracer_payload_info) = trace_rx.recv().await {
-                if let Err(e) = aggregator_handle.insert_payload(tracer_payload_info) {
-                    error!("TRACE_AGENT | Failed to insert payload into aggregator: {e}");
+        tokio::spawn(run_forwarder(
+            trace_rx,
+            trace_barrier_rx,
+            move |tracer_payload_info| {
+                // An error here means the aggregator task is gone and the
+                // payload is lost. Stop the forwarder so a pending barrier
+                // reports the loss via IngestBarrierError instead of
+                // acknowledging a flush that would silently drop payloads.
+                let forwarded = if aggregator_handle
+                    .insert_payload(tracer_payload_info)
+                    .is_err()
+                {
+                    error!("TRACE_AGENT | Aggregator stopped, dropping trace forwarder");
+                    false
+                } else {
+                    true
+                };
+                std::future::ready(forwarded)
+            },
+        ));
+
+        // Set up a channel to send processed stats to our stats aggregator.
+        let (stats_tx, stats_rx): (
+            Sender<pb::ClientStatsPayload>,
+            Receiver<pb::ClientStatsPayload>,
+        ) = mpsc::channel(STATS_PAYLOAD_CHANNEL_BUFFER_SIZE);
+        let (stats_barrier_tx, stats_barrier_rx) =
+            mpsc::channel::<oneshot::Sender<()>>(BARRIER_CHANNEL_BUFFER_SIZE);
+
+        // Start the stats aggregator, which receives and buffers stats payloads to be consumed by the stats flusher.
+        let stats_aggregator_task = stats_aggregator.clone();
+        tokio::spawn(run_forwarder(
+            stats_rx,
+            stats_barrier_rx,
+            move |stats_payload| {
+                let stats_aggregator_task = stats_aggregator_task.clone();
+                async move {
+                    stats_aggregator_task.lock().await.add(stats_payload);
+                    true
                 }
-            }
-        });
+            },
+        ));
 
         TraceAgent {
             config: config.clone(),
@@ -166,41 +348,91 @@ impl TraceAgent {
             invocation_processor_handle,
             appsec_processor,
             tags_provider,
+            ingest_barrier: IngestBarrier {
+                trace_tx: trace_barrier_tx,
+                stats_tx: stats_barrier_tx,
+                _trace_forwarder_keepalive: trace_tx.clone(),
+                _stats_forwarder_keepalive: stats_tx.clone(),
+            },
             tx: trace_tx,
+            stats_tx,
             shutdown_token: CancellationToken::new(),
             stats_concentrator,
             span_deduper,
+            router_extension: None,
+            receiver_port: None,
+            passthrough: None,
         }
     }
 
+    /// Adds the pass-through routes (for example feature flag config), which
+    /// forward to Datadog right away with the resolved API key.
+    #[must_use]
+    pub fn with_passthrough(mut self, passthrough: Passthrough) -> Self {
+        self.passthrough = Some(passthrough);
+        self
+    }
+
+    /// Attaches a [`RouterExtension`] that will be applied to the
+    /// fully-assembled production router before the outer fallback and
+    /// body-limit layers. Without this call, the agent exposes only its
+    /// production routes.
+    #[must_use]
+    pub fn with_router_extension(mut self, extension: Arc<dyn RouterExtension>) -> Self {
+        self.router_extension = Some(extension);
+        self
+    }
+
+    /// Overrides the listener port, which defaults to [`TRACE_AGENT_PORT`]
+    /// (8126). For the test-mode binary, which maps `DD_APM_RECEIVER_PORT`
+    /// to this setting; production callers must keep the default.
+    #[must_use]
+    pub fn with_receiver_port(mut self, port: u16) -> Self {
+        self.receiver_port = Some(port);
+        self
+    }
+
+    /// Binds the trace agent's listening socket on `port`, or
+    /// [`TRACE_AGENT_PORT`] when `None`. Connections are accepted (and queued)
+    /// from here on, before the agent serves.
+    ///
+    /// The extension calls this before it registers: Lambda starts the runtime
+    /// once every extension has registered, and tracers probe `/info` early in
+    /// their init, so the socket must already accept connections by then.
+    ///
+    /// Sets `SO_REUSEADDR` like `tokio::net::TcpListener::bind`. Must run
+    /// inside the tokio runtime.
+    pub fn bind_listener(port: Option<u16>) -> std::io::Result<tokio::net::TcpListener> {
+        let port =
+            port.unwrap_or(u16::try_from(TRACE_AGENT_PORT).expect("TRACE_AGENT_PORT is too large"));
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+        let listener = socket.listen(LISTEN_BACKLOG)?;
+        debug!(
+            "TRACE AGENT | Listening on port {}",
+            listener.local_addr()?.port()
+        );
+        Ok(listener)
+    }
+
+    pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = Self::bind_listener(self.receiver_port)?;
+        self.start_with_listener(listener).await
+    }
+
+    /// Serves on a listener from [`TraceAgent::bind_listener`].
     #[allow(clippy::cast_possible_truncation)]
-    pub async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn start_with_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let now = Instant::now();
 
-        // Set up a channel to send processed stats to our stats aggregator.
-        let (stats_tx, mut stats_rx): (
-            Sender<pb::ClientStatsPayload>,
-            Receiver<pb::ClientStatsPayload>,
-        ) = mpsc::channel(STATS_PAYLOAD_CHANNEL_BUFFER_SIZE);
+        let router = self.make_router()?;
 
-        // Start the stats aggregator, which receives and buffers stats payloads to be consumed by the stats flusher.
-        let stats_aggregator = self.stats_aggregator.clone();
-        tokio::spawn(async move {
-            while let Some(stats_payload) = stats_rx.recv().await {
-                let mut aggregator = stats_aggregator.lock().await;
-                aggregator.add(stats_payload);
-            }
-        });
-
-        let router = self.make_router(stats_tx);
-
-        let port = u16::try_from(TRACE_AGENT_PORT).expect("TRACE_AGENT_PORT is too large");
-        let socket = SocketAddr::from(([127, 0, 0, 1], port));
-        let listener = tokio::net::TcpListener::bind(&socket).await?;
-
-        debug!("TRACE AGENT | Listening on port {TRACE_AGENT_PORT}");
         debug!(
-            "TRACE AGENT | Time taken to start: {} ms",
+            "TRACE AGENT | Time taken to build the router: {} ms",
             now.elapsed().as_millis()
         );
 
@@ -212,7 +444,12 @@ impl TraceAgent {
         Ok(())
     }
 
-    fn make_router(&self, stats_tx: Sender<pb::ClientStatsPayload>) -> Router {
+    /// Builds the production router. The stats endpoint is always wired to
+    /// `self.stats_tx`, the channel [`IngestBarrier`] drains; routing it
+    /// anywhere else would silently take `/v0.6/stats` out of the barrier's
+    /// coverage.
+    fn make_router(&self) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+        let stats_tx = self.stats_tx.clone();
         let stats_generator = Arc::new(StatsGenerator::new(self.stats_concentrator.clone()));
         let trace_state = TraceState {
             config: Arc::clone(&self.config),
@@ -257,15 +494,6 @@ impl TraceAgent {
         let proxy_router = Router::new()
             .route(DSM_AGENT_PATH, post(Self::dsm_proxy))
             .route(PROFILING_ENDPOINT_PATH, post(Self::profiling_proxy))
-            .route(
-                LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
-                post(Self::llm_obs_eval_metric_proxy),
-            )
-            .route(
-                LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
-                post(Self::llm_obs_eval_metric_proxy_v2),
-            )
-            .route(LLM_OBS_SPANS_ENDPOINT_PATH, post(Self::llm_obs_spans_proxy))
             .route(V1_DEBUGGER_ENDPOINT_PATH, post(Self::debugger_logs_proxy))
             .route(V2_DEBUGGER_ENDPOINT_PATH, post(Self::debugger_intake_proxy))
             .route(
@@ -277,18 +505,47 @@ impl TraceAgent {
                 post(Self::instrumentation_proxy),
             )
             .layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT))
+            .with_state(proxy_state.clone());
+
+        let evp_proxy_router = Router::new()
+            .route(
+                LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+                post(Self::llm_obs_eval_metric_proxy),
+            )
+            .route(
+                LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+                post(Self::llm_obs_eval_metric_proxy_v2),
+            )
+            .route(LLM_OBS_SPANS_ENDPOINT_PATH, post(Self::llm_obs_spans_proxy))
+            .route(
+                FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+                post(Self::ffe_flag_evaluation_proxy),
+            )
+            .route(FFE_EXPOSURES_ENDPOINT_PATH, post(Self::ffe_exposures_proxy))
+            .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
         let info_router = Router::new().route(INFO_ENDPOINT_PATH, any(Self::info));
 
-        Router::new()
+        let mut router = Router::new()
             .merge(trace_router)
             .merge(stats_router)
             .merge(proxy_router)
-            .merge(info_router)
+            .merge(evp_proxy_router)
+            .merge(info_router);
+
+        if let Some(passthrough) = &self.passthrough {
+            router = router.merge(passthrough.clone().router());
+        }
+
+        if let Some(extension) = &self.router_extension {
+            router = extension.extend(router)?;
+        }
+
+        Ok(router
             .fallback(handler_not_found)
             // Disable the default body limit so we can use our own limit
-            .layer(DefaultBodyLimit::disable())
+            .layer(DefaultBodyLimit::disable()))
     }
 
     async fn graceful_shutdown(shutdown_token: CancellationToken) {
@@ -402,6 +659,33 @@ impl TraceAgent {
         .await
     }
 
+    async fn ffe_flag_evaluation_proxy(
+        State(state): State<ProxyState>,
+        request: Request,
+    ) -> Response {
+        Self::handle_proxy(
+            state.config,
+            state.proxy_aggregator,
+            request,
+            "event-platform-intake",
+            FFE_FLAG_EVALUATION_INTAKE_PATH,
+            "ffe_flag_evaluation",
+        )
+        .await
+    }
+
+    async fn ffe_exposures_proxy(State(state): State<ProxyState>, request: Request) -> Response {
+        Self::handle_proxy(
+            state.config,
+            state.proxy_aggregator,
+            request,
+            "event-platform-intake",
+            FFE_EXPOSURES_INTAKE_PATH,
+            "ffe_exposures",
+        )
+        .await
+    }
+
     // Used for `/debugger/v1/input` in Exception Replay
     async fn debugger_logs_proxy(State(state): State<ProxyState>, request: Request) -> Response {
         Self::handle_proxy(
@@ -454,10 +738,16 @@ impl TraceAgent {
                     LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
                     LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
                     LLM_OBS_SPANS_ENDPOINT_PATH,
+                    EVP_PROXY_V2_BASE_PATH,
+                    FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+                    FFE_EXPOSURES_ENDPOINT_PATH,
                     V1_DEBUGGER_ENDPOINT_PATH,
                     V2_DEBUGGER_ENDPOINT_PATH,
                     DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
                 ],
+                // The proxy flusher keeps these two headers. Agentless flag discovery needs
+                // both listed before it uses the local route.
+                "evp_proxy_allowed_headers": ["DD-EVP-ORIGIN", "DD-EVP-ORIGIN-VERSION"],
                 "client_drop_p0s": false,
             }
         );
@@ -592,7 +882,10 @@ impl TraceAgent {
 
                 if span.resource == INVOCATION_SPAN_RESOURCE
                     && let Err(e) = invocation_processor_handle
-                        .add_tracer_span(span.clone(), tracer_header_tags.client_computed_stats)
+                        .add_tracer_span(
+                            span.clone(),
+                            tracer_header_tags.generic.client_computed_stats,
+                        )
                         .await
                 {
                     error!("Failed to add tracer span to processor: {}", e);
@@ -729,6 +1022,13 @@ impl TraceAgent {
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown_token.clone()
     }
+
+    /// Barrier over the trace and stats forwarder tasks. Await it before a
+    /// flush to make that flush observe every payload accepted so far.
+    #[must_use]
+    pub fn ingest_barrier(&self) -> IngestBarrier {
+        self.ingest_barrier.clone()
+    }
 }
 
 fn handle_reparenting(reparenting_info: &mut VecDeque<ReparentingInfo>, span: &mut pb::Span) {
@@ -793,8 +1093,25 @@ mod tests {
     //! The `client_computed_stats` bool pinned here is what APMSVLS-487
     //! (`lpimentel/respect-client-computed-stats`) consumes.
 
-    use axum::http::{HeaderMap, HeaderName, HeaderValue};
-    use libdd_trace_utils::trace_utils::TracerHeaderTags;
+    use super::*;
+    use crate::{
+        LAMBDA_RUNTIME_SLUG, config,
+        traces::{
+            span_dedup_service::DedupService, stats_concentrator_service::StatsConcentratorService,
+            trace_aggregator::OwnedTracerHeaderTags, trace_aggregator_service::AggregatorService,
+        },
+    };
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Request};
+    use libdd_common::Endpoint;
+    use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
+    use libdd_trace_utils::{
+        send_data::SendDataBuilder, trace_utils::TracerHeaderTags,
+        tracer_payload::TracerPayloadCollection,
+    };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
 
     /// Build a `HeaderMap` with `name: value` (or no header when `value` is `None`), convert it the
     /// same way `handle_traces` does, and return `(client_computed_stats, client_computed_top_level)`.
@@ -807,7 +1124,10 @@ mod tests {
             );
         }
         let tags: TracerHeaderTags<'_> = (&headers).into();
-        (tags.client_computed_stats, tags.client_computed_top_level)
+        (
+            tags.generic.client_computed_stats,
+            tags.generic.client_computed_top_level,
+        )
     }
 
     fn parse_stats(value: Option<&str>) -> bool {
@@ -869,6 +1189,354 @@ mod tests {
                 parse_top_level(Some(value)),
                 "expected client_computed_top_level == true for {value:?}"
             );
+        }
+    }
+
+    /// Test extension that records how many times its route was hit.
+    struct SpyExtension {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl RouterExtension for SpyExtension {
+        fn extend(
+            &self,
+            router: Router,
+        ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(router.merge(
+                Router::new()
+                    .route(
+                        "/spy",
+                        post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }),
+                    )
+                    .with_state(Arc::clone(&self.hits)),
+            ))
+        }
+    }
+
+    /// Test extension that always fails, used to assert that `make_router`
+    /// surfaces extension errors instead of swallowing them.
+    struct FailingExtension;
+
+    impl RouterExtension for FailingExtension {
+        fn extend(
+            &self,
+            _router: Router,
+        ) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+            Err("extension failed during make_router".into())
+        }
+    }
+
+    fn build_test_agent() -> TraceAgent {
+        build_test_agent_with_aggregator().0
+    }
+
+    fn build_test_agent_with_aggregator() -> (TraceAgent, AggregatorHandle) {
+        let config = Arc::new(config::Config::default());
+        let (concentrator_svc, concentrator) = StatsConcentratorService::new(Arc::clone(&config));
+        tokio::spawn(concentrator_svc.run());
+        let (aggregator_svc, aggregator_handle) = AggregatorService::default();
+        tokio::spawn(aggregator_svc.run());
+        let (dedup_svc, dedup_handle) = DedupService::new();
+        tokio::spawn(dedup_svc.run());
+        let trace_processor = Arc::new(trace_processor::ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: trace_processor::new_error_sampler(0.0),
+            error_rare_sample_tracer_drop: false,
+        });
+        let stats_aggregator = Arc::new(Mutex::new(
+            stats_aggregator::StatsAggregator::new_with_concentrator(concentrator.clone()),
+        ));
+        let proxy_aggregator = Arc::new(Mutex::new(proxy_aggregator::Aggregator::default()));
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+
+        let agent = TraceAgent::new(
+            config,
+            aggregator_handle.clone(),
+            trace_processor,
+            stats_aggregator,
+            Arc::new(stats_processor::ServerlessStatsProcessor {}),
+            proxy_aggregator,
+            InvocationProcessorHandle::noop(),
+            None,
+            tags_provider,
+            concentrator,
+            dedup_handle,
+        );
+
+        (agent, aggregator_handle)
+    }
+
+    fn stub_payload() -> SendDataBuilderInfo {
+        let header_tags = TracerHeaderTags::default();
+        let owned_tags = OwnedTracerHeaderTags::from(header_tags.clone());
+        let size = 1;
+        let builder = SendDataBuilder::new(
+            size,
+            TracerPayloadCollection::V07(Vec::new()),
+            header_tags,
+            &Endpoint::from_slice("localhost"),
+        );
+
+        SendDataBuilderInfo::new(builder, size, owned_tags)
+    }
+
+    /// Once `bind_listener` returns, clients can connect before the agent serves.
+    #[tokio::test]
+    async fn bind_accepts_connections_before_serving() {
+        let listener = TraceAgent::bind_listener(Some(0)).expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        std::net::TcpStream::connect(addr).expect("connect before serving");
+    }
+
+    /// A payload is only handed to the aggregator by a background forwarder
+    /// task, so accepting it does not by itself make it visible to a flush.
+    /// `ingest_barrier` closes that gap: on this single-threaded runtime the
+    /// forwarder cannot have run before the barrier is awaited.
+    #[tokio::test]
+    async fn ingest_barrier_waits_for_queued_payloads_to_reach_the_aggregator() {
+        let (agent, aggregator_handle) = build_test_agent_with_aggregator();
+        let trace_tx = agent.get_sender_copy();
+        let barrier = agent.ingest_barrier();
+
+        for _ in 0..3 {
+            trace_tx.send(stub_payload()).await.expect("send payload");
+        }
+
+        barrier.wait().await.expect("barrier");
+
+        let batches = aggregator_handle.get_batches().await.expect("get_batches");
+        let payloads: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(payloads, 3);
+    }
+
+    /// Mirrors the test-mode shutdown drain: the listener task owns the
+    /// `TraceAgent`, so the agent (and every payload sender it holds) is gone
+    /// by the time the final barrier runs. That must not be reported as a dead
+    /// forwarder, because the forwarders drain their queues before exiting.
+    #[tokio::test]
+    async fn ingest_barrier_succeeds_after_the_agent_is_dropped() {
+        let (agent, aggregator_handle) = build_test_agent_with_aggregator();
+        let trace_tx = agent.get_sender_copy();
+        let barrier = agent.ingest_barrier();
+
+        trace_tx.send(stub_payload()).await.expect("send payload");
+        drop(trace_tx);
+        drop(agent);
+
+        barrier.wait().await.expect("barrier after agent drop");
+
+        let batches = aggregator_handle.get_batches().await.expect("get_batches");
+        let payloads: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(payloads, 1);
+    }
+
+    #[tokio::test]
+    async fn with_router_extension_adds_reachable_route_to_make_router() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let agent = build_test_agent().with_router_extension(Arc::new(SpyExtension {
+            hits: Arc::clone(&hits),
+        }));
+        let router = agent.make_router().expect("make_router");
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spy")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn make_router_propagates_extension_error() {
+        let agent = build_test_agent().with_router_extension(Arc::new(FailingExtension));
+        let err = agent
+            .make_router()
+            .expect_err("make_router should surface extension error");
+
+        assert!(
+            err.to_string()
+                .contains("extension failed during make_router"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn make_router_returns_404_for_extension_route_when_none_attached() {
+        let agent = build_test_agent();
+        let router = agent.make_router().expect("make_router");
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spy")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The `/info` fields tracers read to pick a local EVP route. Discovery prefers
+    /// v4 when it is listed; dd-trace-java and dd-trace-go LLM Obs need the trailing
+    /// slash; agentless flag discovery needs both identity headers.
+    #[tokio::test]
+    async fn info_advertises_evp_proxy_for_feature_flags() {
+        let response = TraceAgent::info().await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("info body");
+        let info: serde_json::Value = serde_json::from_slice(&body).expect("info json");
+        let endpoints: Vec<&str> = info["endpoints"]
+            .as_array()
+            .expect("endpoints")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        // Literals, not the production constants, so a typo fails here.
+        for path in [
+            "/evp_proxy/v2/",
+            "/evp_proxy/v2/api/v2/flagevaluation",
+            "/evp_proxy/v2/api/v2/exposures",
+        ] {
+            assert!(endpoints.contains(&path), "missing {path} in {endpoints:?}");
+        }
+        assert!(
+            !endpoints
+                .iter()
+                .any(|e| e.trim_start_matches('/').starts_with("evp_proxy/v4")),
+            "v4 is listed, so tracers would send to unrouted v4 paths: {endpoints:?}"
+        );
+        let headers: Vec<String> = info["evp_proxy_allowed_headers"]
+            .as_array()
+            .expect("evp_proxy_allowed_headers")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        for header in ["dd-evp-origin", "dd-evp-origin-version"] {
+            assert!(
+                headers.iter().any(|h| h == header),
+                "missing {header} in {headers:?}"
+            );
+        }
+    }
+
+    /// EVP paths without a route return 404 and are not buffered.
+    #[tokio::test]
+    async fn unrouted_evp_paths_return_not_found() {
+        let agent = build_test_agent();
+        let router = agent.make_router().expect("make_router");
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/evp_proxy/v2/api/v2/not-a-flag-route")
+                    .header("X-Datadog-EVP-Subdomain", "event-platform-intake")
+                    .body(Body::from("{}"))
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(agent.proxy_aggregator.lock().await.get_batch().is_empty());
+    }
+
+    /// Tracers send EVP batches of about 5 MiB at most (the envelope can add a
+    /// little). Sent with Content-Length, such a batch gets 413 under the default
+    /// 2 MiB proxy limit, and tracers drop the rejected batch.
+    #[tokio::test]
+    async fn evp_proxy_routes_accept_five_mib_batches() {
+        for path in [
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+        ] {
+            for (size, expected) in [
+                (5 * 1024 * 1024 + 64 * 1024, StatusCode::OK),
+                (
+                    EVP_PROXY_REQUEST_BODY_LIMIT + 1,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ),
+            ] {
+                let agent = build_test_agent();
+                let router = agent.make_router().expect("make_router");
+                let response = router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("Content-Type", "application/json")
+                            .header("Content-Length", size.to_string())
+                            .body(Body::from(vec![b' '; size]))
+                            .expect("build request"),
+                    )
+                    .await
+                    .expect("route response");
+                assert_eq!(response.status(), expected, "{path} with {size} bytes");
+                let queued = agent.proxy_aggregator.lock().await.get_batch().len();
+                assert_eq!(queued, usize::from(expected == StatusCode::OK), "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn feature_flag_events_are_relayed_to_event_platform_intake() {
+        let agent = build_test_agent();
+        let site = agent.config.site.clone();
+        let router = agent.make_router().expect("make_router");
+        // Literals: the tracer paths and the intake paths are the contract.
+        for (path, intake) in [
+            (
+                "/evp_proxy/v2/api/v2/flagevaluation",
+                "/api/v2/flagevaluation",
+            ),
+            ("/evp_proxy/v2/api/v2/exposures", "/api/v2/exposures"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Content-Type", "application/json")
+                        .header("DD-EVP-ORIGIN", "dd-trace-py")
+                        .header("DD-EVP-ORIGIN-VERSION", "4.17.0")
+                        .header("X-Datadog-EVP-Subdomain", "event-platform-intake")
+                        .body(Body::from(r#"{"events":[]}"#))
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let batch = agent.proxy_aggregator.lock().await.get_batch();
+            assert_eq!(batch.len(), 1, "{path}");
+            assert_eq!(
+                batch[0].target_url,
+                format!("https://event-platform-intake.{site}{intake}")
+            );
+            assert_eq!(batch[0].headers["dd-evp-origin"], "dd-trace-py");
+            assert_eq!(batch[0].headers["dd-evp-origin-version"], "4.17.0");
         }
     }
 }
