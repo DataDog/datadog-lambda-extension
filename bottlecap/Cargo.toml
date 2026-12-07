@@ -105,11 +105,11 @@ libdd-trace-normalization = "4.3.1"
 libdd-trace-obfuscation = { version = "12.0.0", default-features = false }
 libdd-trace-stats = { version = "13.0.0", default-features = false }
 datadog-opentelemetry = { version = "0.6.0", default-features = false, features = ["_unstable_propagation"] }
-dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
-datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
-datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
-datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
-datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "e462105e918904e6b1ad2ebc153ae561cebe5a34", default-features = false }
+dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
+datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
+datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
+datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
+datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
 # Shared mock APM intake crate from serverless-components, linked only by the
 # standalone mock-intake binary behind the `mock-intake` feature. The APM /
 # DSM integration tests consume it as an ungated dev-dependency below.
