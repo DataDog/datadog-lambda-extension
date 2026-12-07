@@ -138,7 +138,7 @@ async fn test_processor() {
             }
         }
     }
-    let waf_version = libddwaf::get_version().to_string_lossy().to_string();
+    let waf_version = libddwaf::version().to_string_lossy().to_string();
     /// Marker for metrics we can't statically know the value of, but must be present & > 0...
     const ANY_POSITIVE_VALUE_IS_FINE: f64 = f64::NAN;
     for (rid, expected) in [
@@ -311,7 +311,7 @@ async fn test_processor() {
                 "_dd.appsec.fp.http.header": "hdr-0000000010-40b52535-5-1e6648af",
                 "_dd.appsec.fp.http.network": "net-1-1000000000",
                 "_dd.appsec.fp.session": "ssn--45f15964-7f506709-",
-                "_dd.appsec.json": r#"{"triggers":[{"rule":{"id":"ua0-600-12x","name":"Arachni","on_match":[],"tags":{"capec":"1000/118/169","category":"attack_attempt","confidence":"1","cwe":"200","module":"waf","tool_name":"Arachni","type":"attack_tool"}},"rule_matches":[{"operator":"match_regex","operator_value":"^Arachni\\/v","parameters":[{"address":"server.request.headers.no_cookies","highlight":["Arachni/v"],"key_path":["user-agent","0"],"value":"Arachni/v2"}]}]}]}"#,
+                "_dd.appsec.json": r#"{"triggers":[{"rule":{"id":"ua0-600-12x","name":"Arachni","on_match":[],"tags":{"capec":"1000/118/169","category":"attack_attempt","confidence":"1","cwe":"200","module":"waf","tool_name":"Arachni","type":"attack_tool"}},"rule_matches":[{"operator":"match_regex","operator_value":"^Arachni\\/v","parameters":[{"address":"server.request.headers.no_cookies","highlight":["Arachni/v"],"key_path":["user-agent",0],"value":"Arachni/v2"}]}]}]}"#,
                 "_dd.appsec.s.req.body": r#"[{"hello":[8]}]"#,
                 "_dd.appsec.s.req.cookies": r#"[{"cookie1":[[[8]],{"len":1}],"cookie2":[[[8]],{"len":1}]}]"#,
                 "_dd.appsec.s.req.headers": r#"[{"accept":[[[8]],{"len":1}],"content-length":[[[8]],{"len":1}],"host":[[[8]],{"len":1}],"user-agent":[[[8]],{"len":1}],"x-amzn-trace-id":[[[8]],{"len":1}],"x-datadog-parent-id":[[[8]],{"len":1}],"x-datadog-sampling-priority":[[[8]],{"len":1}],"x-datadog-trace-id":[[[8]],{"len":1}],"x-forwarded-for":[[[8]],{"len":1}],"x-forwarded-port":[[[8]],{"len":1}],"x-forwarded-proto":[[[8]],{"len":1}]}]"#,
@@ -338,6 +338,70 @@ async fn test_processor() {
             }
         },
         span,
+    );
+}
+
+#[tokio::test]
+async fn test_processor_detects_attack_in_multipart_field() {
+    let cfg = Config {
+        ext: bottlecap::config::LambdaConfig {
+            serverless_appsec_enabled: true,
+            appsec_waf_timeout: Duration::from_secs(60), // Ample so it does not time out on slow CI hosts
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let mut subject = Processor::new(&cfg).expect("failed to create Processor");
+
+    let mut event: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "payloads/api_gateway_http_event_appsec.json"
+    ))
+    .expect("failed to parse request payload");
+    event["headers"] = serde_json::json!({
+        "Content-Type": "multipart/form-data; boundary=B",
+        "User-Agent": "test",
+    });
+    event["body"] = "--B\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n<script>alert(document.cookie)</script>\r\n--B--".into();
+    event["isBase64Encoded"] = false.into();
+    let payload = IdentifiedTrigger::APIGatewayHttpEvent(
+        serde_json::from_value(event).expect("failed to build request payload"),
+    );
+
+    subject
+        .process_invocation_next("rid-multipart", &payload)
+        .await;
+    subject
+        .process_invocation_result("rid-multipart", &Bytes::from(r#"{"statusCode": 200}"#))
+        .await;
+    let mut span = Span {
+        meta: HashMap::from([("request_id".to_string(), "rid-multipart".to_string())]),
+        ..Span::default()
+    };
+    subject.process_span(&mut span);
+
+    assert_eq!(
+        Some("true"),
+        span.meta.get("appsec.event").map(String::as_str)
+    );
+    let triggers: serde_json::Value = serde_json::from_str(
+        span.meta
+            .get("_dd.appsec.json")
+            .expect("missing _dd.appsec.json"),
+    )
+    .expect("_dd.appsec.json is not JSON");
+    let body_matches: Vec<_> = triggers["triggers"]
+        .as_array()
+        .expect("triggers is an array")
+        .iter()
+        .flat_map(|t| t["rule_matches"].as_array().cloned().unwrap_or_default())
+        .flat_map(|m| m["parameters"].as_array().cloned().unwrap_or_default())
+        .filter(|p| p["address"] == "server.request.body")
+        .collect();
+    assert!(
+        body_matches
+            .iter()
+            .any(|p| p["key_path"] == serde_json::json!(["comment"])),
+        "no server.request.body match on the multipart field: {triggers}"
     );
 }
 
