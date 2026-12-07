@@ -3726,7 +3726,9 @@ mod tests {
         }
     }
 
-    /// The order in which one request's events reach the processor.
+    /// The order in which one request's events reach the processor. The main loop handles
+    /// telemetry while it waits for its `/next` response, so `PlatformStart`, and even
+    /// `PlatformRuntimeDone`, can reach the processor before the Invoke event.
     #[derive(Clone, Copy, Debug)]
     enum EventOrder {
         /// Invoke, then `PlatformStart`.
@@ -3737,12 +3739,10 @@ mod tests {
         InvokeLast,
     }
 
-    // `PlatformStart` (telemetry listener) and the `Invoke` event (main loop) reach the
-    // processor independently, so either can be processed first. These tests drive one
-    // request through each order and expect the same spans: the `aws.lambda` span starts at
-    // the `PlatformStart` time and the inferred API Gateway span covers the time from the API
-    // Gateway request to the end of the invocation. Without `request_id_header`, the tracer's
-    // start-invocation and end-invocation calls are paired by order, as for older tracers.
+    /// Sends one API Gateway request through the processor with its events in the given order,
+    /// and returns the spans sent as (name, start, duration). Without `request_id_header`, the
+    /// tracer's start-invocation and end-invocation calls are paired by order, as for older
+    /// tracers.
     async fn run_one_request(
         order: EventOrder,
         request_id_header: bool,
@@ -3837,111 +3837,29 @@ mod tests {
         spans
     }
 
-    // The main loop can still be waiting for its `/next` response while telemetry is being
-    // processed, so `PlatformRuntimeDone` can also be processed before the `Invoke` event.
-    // The start time kept from `PlatformStart` must survive until the context is created.
-    #[tokio::test]
-    async fn test_start_time_survives_runtime_done_processed_before_invoke_event() {
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let config = Arc::new(config::Config {
-            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
-            service: Some("test-service".to_string()),
-            ..config::Config::default()
-        });
-        let mut p = setup_with_config(Arc::clone(&config));
-        let tags_provider = Arc::new(provider::Provider::new(
-            Arc::clone(&config),
-            LAMBDA_RUNTIME_SLUG.to_string(),
-            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
-        ));
-        let (trace_sender, _trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
-        let request_id = String::from("req-A");
-        let platform_start_ms: i64 = 1_800_000_000_028;
-        let platform_start =
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(platform_start_ms)
-                .expect("valid timestamp");
-
-        // PlatformStart -> PlatformRuntimeDone -> Invoke
-        p.on_platform_start(request_id.clone(), platform_start);
-        p.on_platform_runtime_done(
-            &request_id,
-            RuntimeDoneMetrics {
-                duration_ms: 53.0,
-                produced_bytes: None,
-            },
-            Status::Success,
-            None,
-            tags_provider,
-            trace_sender,
-            platform_start_ms / 1000,
-        )
-        .await;
-        p.on_invoke_event(request_id.clone());
-
-        assert_eq!(
-            p.context_buffer
-                .get(&request_id)
-                .expect("context created by the Invoke event")
-                .invocation_span
-                .start,
-            platform_start_ms * 1_000_000
-        );
-    }
-
-    #[tokio::test]
-    async fn test_invoke_event_then_platform_start_sets_span_start() {
-        let spans = run_one_request(EventOrder::InvokeFirst, true).await;
-
-        let lambda = spans
-            .iter()
-            .find(|s| s.0 == "aws.lambda")
-            .expect("aws.lambda span");
-        let inferred = spans
-            .iter()
-            .find(|s| s.0 == "aws.apigateway")
-            .expect("inferred API Gateway span");
-        // Lambda started 28 ms after the API Gateway request and ran 53 ms.
-        assert_eq!(lambda.1, 1_800_000_000_028_000_000);
-        assert_eq!(lambda.2, 53_000_000);
-        assert_eq!(inferred.2, 81_000_000);
-    }
-
-    #[tokio::test]
-    async fn test_platform_start_before_invoke_event_keeps_start_time() {
-        let spans = run_one_request(EventOrder::PlatformStartFirst, true).await;
-
-        let lambda = spans
-            .iter()
-            .find(|s| s.0 == "aws.lambda")
-            .expect("aws.lambda span");
-        let inferred = spans
-            .iter()
-            .find(|s| s.0 == "aws.apigateway")
-            .expect("inferred API Gateway span");
-        // Same values as when the Invoke event is processed first.
-        assert_eq!(lambda.1, 1_800_000_000_028_000_000);
-        assert_eq!(lambda.2, 53_000_000);
-        assert_eq!(inferred.2, 81_000_000);
-        assert_eq!(spans, run_one_request(EventOrder::InvokeFirst, true).await);
-    }
-
-    // `PlatformRuntimeDone` can also be processed before the Invoke event, and older tracers
-    // don't send the request ID header. Every order must send the same spans as the usual one.
+    // Every order sends the same spans: the `aws.lambda` span starts at `PlatformStart`, 28 ms
+    // after the API Gateway request, and runs 53 ms, and the inferred API Gateway span runs from
+    // the request to the end of the invocation.
     #[tokio::test]
     async fn test_every_event_order_sends_the_same_spans() {
-        for request_id_header in [true, false] {
-            let expected = run_one_request(EventOrder::InvokeFirst, request_id_header).await;
-            for name in ["aws.lambda", "aws.apigateway"] {
-                assert!(
-                    expected.iter().any(|s| s.0 == name),
-                    "expected a {name} span with request_id_header {request_id_header}: {expected:?}"
-                );
-            }
-            for order in [EventOrder::PlatformStartFirst, EventOrder::InvokeLast] {
+        let expected: Vec<(String, i64, i64)> = vec![
+            (
+                "aws.apigateway".to_string(),
+                1_800_000_000_000_000_000,
+                81_000_000,
+            ),
+            (
+                "aws.lambda".to_string(),
+                1_800_000_000_028_000_000,
+                53_000_000,
+            ),
+        ];
+        for order in [
+            EventOrder::InvokeFirst,
+            EventOrder::PlatformStartFirst,
+            EventOrder::InvokeLast,
+        ] {
+            for request_id_header in [true, false] {
                 assert_eq!(
                     run_one_request(order, request_id_header).await,
                     expected,
@@ -3960,7 +3878,6 @@ mod tests {
             // Resolves the cold start hold-back, so the setup emits the metric right away.
             p.on_platform_init_start(Utc::now(), None);
 
-            let before = Utc::now().timestamp();
             let request_id = String::from("req-A");
             if platform_start_first {
                 p.on_platform_start(request_id.clone(), Utc::now());
@@ -3969,39 +3886,19 @@ mod tests {
                 p.on_invoke_event(request_id.clone());
                 p.on_platform_start(request_id.clone(), Utc::now());
             }
-            let after = Utc::now().timestamp();
 
-            let runtime = p.runtime.clone().expect("runtime resolved by the setup");
-            let mut count = 0;
-            // A repeated setup would see the existing context and tag its count `cold_start:false`,
-            // so count under both tag sets. The metric is bucketed by 10 s; look in both buckets
-            // in case the test crossed one.
-            for cold_start in [true, false] {
-                let tags = dogstatsd::metric::SortedTags::parse(&format!(
-                    "cold_start:{cold_start},runtime:{runtime}"
-                ))
-                .ok();
-                for ts in std::collections::BTreeSet::from([(before / 10) * 10, (after / 10) * 10])
-                {
-                    if let Some(metric) = p
-                        .enhanced_metrics
-                        .aggr_handle
-                        .get_entry_by_id(
-                            crate::metrics::enhanced::constants::INVOCATIONS_METRIC.into(),
-                            tags.clone(),
-                            ts,
-                        )
-                        .await
-                        .unwrap()
-                    {
-                        let dogstatsd::metric::MetricValue::Distribution(sketch) = metric.value
-                        else {
-                            panic!("expected a distribution metric");
-                        };
-                        count += sketch.count();
-                    }
-                }
-            }
+            // Count every invocation sample, whatever its tags or time bucket.
+            let flushed = p.enhanced_metrics.aggr_handle.flush().await.unwrap();
+            let count: i64 = flushed
+                .distributions
+                .iter()
+                .flat_map(|payload| &payload.sketches)
+                .filter(|sketch| {
+                    &*sketch.metric == crate::metrics::enhanced::constants::INVOCATIONS_METRIC
+                })
+                .flat_map(|sketch| &sketch.dogsketches)
+                .map(|dogsketch| dogsketch.cnt)
+                .sum();
             assert_eq!(
                 count, 1,
                 "expected 1 invocation (platform_start_first: {platform_start_first})"
@@ -4013,47 +3910,22 @@ mod tests {
     // the first one takes over the empty context created by `platform.initStart`.
     #[tokio::test]
     async fn test_managed_instance_platform_start_sets_up_each_invocation() {
-        use crate::config::aws::LAMBDA_MANAGED_INSTANCES_INIT_TYPE;
-
-        let aws_config = Arc::new(AwsConfig {
-            region: "us-east-1".into(),
-            aws_lwa_proxy_lambda_runtime_api: Some("***".into()),
-            function_name: "test-function".into(),
-            sandbox_init_time: Instant::now(),
-            runtime_api: "***".into(),
-            exec_wrapper: None,
-            initialization_type: LAMBDA_MANAGED_INSTANCES_INIT_TYPE.into(),
-        });
-        let config = Arc::new(config::Config::default());
-        let tags_provider = Arc::new(provider::Provider::new(
-            Arc::clone(&config),
-            LAMBDA_RUNTIME_SLUG.to_string(),
-            &HashMap::new(),
-        ));
-        let (service, handle) =
-            AggregatorService::new(EMPTY_TAGS, 1024).expect("failed to create aggregator service");
-        tokio::spawn(service.run());
-        let propagator = Arc::new(DatadogCompositePropagator::new(Arc::clone(&config)));
-        let (durable_context_tx, _) = tokio::sync::mpsc::channel(1);
-        let mut p = Processor::new(
-            tags_provider,
-            config,
-            aws_config,
-            handle,
-            propagator,
-            durable_context_tx,
-        );
-
+        let mut p = setup_managed_instance();
         p.on_platform_init_start(Utc::now(), None);
-        let start = Utc::now();
-        p.on_platform_start(String::from("req-1"), start);
-        p.on_platform_start(String::from("req-2"), start);
+        let start_1 = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_800_000_000_000)
+            .expect("valid timestamp");
+        let start_2 = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_800_000_000_005)
+            .expect("valid timestamp");
+        p.on_platform_start(String::from("req-1"), start_1);
+        p.on_platform_start(String::from("req-2"), start_2);
 
-        // req-1 took over the init context, req-2 got a new one, and both have their start time.
+        // req-1 took over the init context, req-2 got a new one, and each has its own start time.
         assert_eq!(p.context_buffer.size(), 2);
         assert!(p.context_buffer.get(&String::new()).is_none());
-        let start_ns = start.timestamp_nanos_opt().expect("valid timestamp");
-        for request_id in ["req-1", "req-2"] {
+        for (request_id, start_ns) in [
+            ("req-1", 1_800_000_000_000_000_000),
+            ("req-2", 1_800_000_000_005_000_000),
+        ] {
             let context = p
                 .context_buffer
                 .get(&request_id.to_string())
