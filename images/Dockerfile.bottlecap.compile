@@ -31,6 +31,10 @@ ENV AWS_LC_FIPS_SYS_CC=clang
 ENV AWS_LC_FIPS_SYS_CXX=clang++
 
 WORKDIR /tmp/dd/bottlecap
+# KEEP_SYMBOLS=1 builds the same source and profile with strip disabled, so the
+# linker keeps the symbol table. Only the `bottlecap symbols` CI job sets it;
+# that output is never shipped. Declared here so both variants share the layers above.
+ARG KEEP_SYMBOLS=0
 RUN --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=bind,source=.,target=/tmp/dd,rw \
@@ -48,6 +52,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/git \
     else \
         export BUILD_MODE=debug; \
         export BUILD_FLAG=""; \
+    fi; \
+    if [ "${KEEP_SYMBOLS}" = "1" ]; then \
+        export CARGO_PROFILE_RELEASE_STRIP=false; \
     fi; \
     # Tune codegen for the known Lambda CPUs: arm64 is Graviton2 (neoverse-n1),
     # x86_64 uses the universally-safe x86-64-v2 baseline (NOT v3, which risks SIGILL).
