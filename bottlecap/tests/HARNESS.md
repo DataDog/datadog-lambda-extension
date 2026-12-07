@@ -28,6 +28,7 @@ a test whose expected behavior is a design choice, not a plain bug.
 | `tests/fault_injection_test.rs` | Intake faults: a 503 storm, an oversized trace, a response cut off mid-body. |
 | `tests/config_robustness_test.rs` | Wrong-typed config values. |
 | `tests/port_conflict_test.rs` | Another process holds port 8124 or 8126. |
+| `tests/proxy_tls_test.rs` | `DD_PROXY_HTTPS` + `DD_TLS_CERT_FILE`: a trace reaches a private-CA HTTPS intake through a CONNECT proxy (a TLS front over `FaultIntake`, a CONNECT proxy that only tunnels to it). |
 | `.config/nextest.toml` | `fixed-ports` test group (`max-threads = 1`) for these binaries. |
 
 ## Write a new fault test in 10 lines
@@ -151,7 +152,7 @@ async fn my_fault() {
 `AWS_REGION`/`AWS_DEFAULT_REGION=us-east-1`, `LAMBDA_TASK_ROOT=<tempdir>`,
 `DD_API_KEY=<TEST_API_KEY>`, `DD_SITE=datadoghq.com`, `DD_LOG_LEVEL=debug`,
 `DD_SERVERLESS_FLUSH_STRATEGY=end`,
-`DD_DD_URL`/`DD_URL`/`DD_APM_DD_URL`/`DD_LOGS_CONFIG_LOGS_DD_URL=http://<intake>`,
+`DD_DD_URL`/`DD_URL`/`DD_APM_DD_URL`/`DD_LOGS_CONFIG_LOGS_DD_URL`/`DD_OTLP_CONFIG_METRICS_DD_URL=http://<intake>`,
 `DD_HTTP_PROTOCOL=http1` (the fakes speak HTTP/1.1; the default client uses h2
 prior knowledge), `DD_PROXY_HTTPS=http://127.0.0.1:1` (trace stats follow
 `DD_SITE` over https; an https-only proxy on a closed port fails them at once
@@ -163,7 +164,8 @@ while the `http://` intake URLs bypass it). Managed Instance mode adds
 ```sh
 cd bottlecap
 cargo nextest run --test lifecycle_contract_test --test fault_injection_test \
-    --test config_robustness_test --test port_conflict_test            # CI set, ignored skipped
+    --test config_robustness_test --test port_conflict_test \
+    --test proxy_tls_test                                              # CI set, ignored skipped
 cargo nextest run --test fault_injection_test --run-ignored only          # not-yet-fixed tests (none yet)
 cargo test --test fault_injection_test                                    # also serialized
 ```

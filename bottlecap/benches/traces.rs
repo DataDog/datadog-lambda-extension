@@ -62,7 +62,7 @@ fn processor(config: &Config) -> ServerlessTraceProcessor {
             },
             ..Default::default()
         }),
-        error_sampler: trace_processor::new_error_sampler(false),
+        error_sampler: trace_processor::new_error_sampler(0.0),
         error_rare_sample_tracer_drop: false,
     }
 }
