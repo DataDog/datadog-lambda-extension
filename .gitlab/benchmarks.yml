@@ -1,0 +1,59 @@
+# Criterion A/B on the Benchmarking Platform bare-metal runner, after libdatadog's
+# .gitlab/benchmarks.yml. The baseline (merge-base with main) and the candidate (the pushed
+# commit) build and run one after the other in this job, on one machine. It reports and never
+# gates: the table is in the job log and in bench-report/comparison.txt.
+#
+# The job timeout covers the run only, not the time in pending. If no runner picks the job up,
+# GitLab drops it as stuck (stuck_or_timeout_failure): after 1 hour when no online runner matches,
+# after 24 hours otherwise. allow_failure keeps the pipeline green, and the retry list below
+# leaves out stuck_or_timeout_failure, so a stuck job is not queued again.
+benchmarks:
+  stage: benchmarks
+  tags: ["runner:apm-k8s-tweaked-metal"]
+  # The CI image the cargo jobs use (rustup, protoc, clang); rust-toolchain.toml picks the toolchain.
+  image: registry.ddbuild.io/ci/datadog-lambda-extension:latest@sha256:8d0e0a00923dc5e155b61725590a1e3f33ab5a33e36f15bbf75ef382939e6fff
+  needs: []
+  rules:
+    # Tags are releases; web and schedule are the manual and timed runs.
+    - if: '$CI_COMMIT_TAG || $CI_PIPELINE_SOURCE =~ /^(web|schedule)$/'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_BRANCH =~ /^(release|hotfix)[-\/]/'
+      when: never
+    - changes:
+        paths:
+          - bottlecap/**/*
+          - .gitlab/benchmarks/**/*
+          - .gitlab/benchmarks.yml
+        compare_to: refs/heads/main
+  allow_failure: true
+  interruptible: true
+  # Two fat-LTO builds of five bench targets, then about 4 minutes of measurement per side.
+  timeout: 90m
+  retry:
+    max: 2
+    # Infra failures only; a script_failure (a bench that panics) never runs again.
+    when:
+      - unknown_failure
+      - data_integrity_failure
+      - runner_system_failure
+      - scheduler_failure
+      - api_failure
+  variables:
+    GIT_DEPTH: "0"
+    CARGO_INCREMENTAL: "0"
+    CARGO_TARGET_DIR: ${CI_PROJECT_DIR}/.bench-target
+    BENCH_OUT: ${CI_PROJECT_DIR}/bench-report
+    # Align every function to 64 bytes, so unchanged code keeps its cache-line placement when
+    # other code moves (libdatadog measured up to 30 % without it). Both sides get it.
+    RUSTFLAGS: "-C llvm-args=-align-all-functions=6"
+  script:
+    - (cd / && cargo install --locked critcmp --version 0.1.8)
+    - git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
+    # The code under test runs next; it must not see the job token.
+    - unset CI_JOB_TOKEN
+    - .gitlab/benchmarks/run-ab.sh
+  artifacts:
+    when: always
+    expire_in: 3 months
+    paths:
+      - bench-report/
