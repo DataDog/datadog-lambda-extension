@@ -8,7 +8,26 @@ The Datadog Lambda Extension ("Bottlecap") is an AWS Lambda Extension written in
 
 ## Common Commands
 
-All Rust code lives under `bottlecap/`. Run these from that directory unless noted.
+All Rust code lives under `bottlecap/`. Run these from that directory unless noted. CI runs the same commands (`.github/workflows/rs_ci.yml`).
+
+- Build: `cargo build`
+- Test: `cargo nextest run --workspace`
+- Lint: `cargo clippy --workspace --all-targets --features default`. CI also runs it with `--features default,test-mode` and with `--no-default-features --features fips`.
+- Format: `cargo fmt --all -- --check`
+
+## Testing
+
+- Unit tests live next to the code. Integration tests are in `bottlecap/tests/`.
+- Process-level tests run the real binary against a fake Lambda API and an intake that fails on demand. Read `bottlecap/tests/HARNESS.md` before you add or change one. Each reliability fix should come with one of these tests.
+- Shared test inputs (telemetry batches, logs, traces, metrics, trigger events) are in `bottlecap/tests/fixtures/`. See `bottlecap/tests/fixtures/README.md`.
+
+## Where New Code Goes
+
+The `serverless-components` repo (https://github.com/DataDog/serverless-components) holds Rust crates that this extension and the Azure and Google Cloud Platform (GCP) serverless agents share, for example `dogstatsd`, `datadog-fips` and `datadog-agent-config`.
+
+- Before you add a new functionality, check whether `serverless-components` already has it. If it does, use it from there.
+- If it does not, decide whether other serverless agents can also use the code. If they can, add it to `serverless-components`, not to this repo.
+- If the decision is not clear, tell the engineer to speak with the Serverless Azure and GCP team. Do the same if you must change an existing crate in `serverless-components`.
 
 ## Code Style
 

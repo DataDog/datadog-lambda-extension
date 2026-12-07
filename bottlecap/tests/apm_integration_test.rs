@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bottlecap::LAMBDA_RUNTIME_SLUG;
-use bottlecap::config::{Config, get_config};
+use bottlecap::config::{Config, DEFAULT_APM_ERROR_TPS, get_config};
 use bottlecap::tags::provider::Provider;
 use bottlecap::traces::http_client::create_client;
 use bottlecap::traces::stats_aggregator::StatsAggregator;
@@ -334,6 +334,18 @@ async fn run_processor_pipeline_with_traces(
     client_computed_stats: bool,
     traces: Vec<Vec<pb::Span>>,
 ) -> PipelineOutcome {
+    run_processor_pipeline_with_settings(compute_on_extension, client_computed_stats, false, traces)
+        .await
+}
+
+/// Like [`run_processor_pipeline_with_traces`], but also controls whether the
+/// `error_rare_sample_tracer_drop` APM feature is enabled on the processor.
+async fn run_processor_pipeline_with_settings(
+    compute_on_extension: bool,
+    client_computed_stats: bool,
+    error_rare_sample_tracer_drop: bool,
+    traces: Vec<Vec<pb::Span>>,
+) -> PipelineOutcome {
     let fake_intake = FakeIntake::start().await;
 
     let config = Arc::new(Config {
@@ -362,10 +374,9 @@ async fn run_processor_pipeline_with_traces(
     let sender = SendingTraceProcessor {
         appsec: None,
         processor: Arc::new(ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
-            error_sampler: new_error_sampler(true),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: new_error_sampler(DEFAULT_APM_ERROR_TPS),
+            error_rare_sample_tracer_drop,
         }),
         trace_tx,
         stats_generator: Arc::new(StatsGenerator::new(concentrator_handle.clone())),
@@ -474,74 +485,315 @@ async fn run_processor_pipeline(
 const COMPUTE_STATS_KEY: &str = "_dd.compute_stats";
 
 fn captured_compute_stats(traces: &[pb::AgentPayload]) -> Option<String> {
-    let span = traces
-        .iter()
-        .flat_map(|p| &p.tracer_payloads)
-        .flat_map(|tp| &tp.chunks)
-        .flat_map(|c| &c.spans)
+    let span = captured_trace_spans(traces)
         .find(|s| s.name == "web.request")
         .expect("web.request span should be present");
     span.meta.get(COMPUTE_STATS_KEY).cloned()
 }
 
-/// An errored P0 trace is rescued and reaches the intake, while a non-errored P0 trace is dropped.
+/// Single-span trace root with the given sampling priority and error flag.
+fn sampled_root_span(trace_id: u64, priority: f64, error: i32) -> pb::Span {
+    pb::Span {
+        service: "fake-intake-trace-service".to_string(),
+        name: "web.request".to_string(),
+        resource: "GET /fake".to_string(),
+        trace_id,
+        span_id: trace_id,
+        parent_id: 0,
+        start: STATS_SPAN_START_NS,
+        duration: 5_000_000,
+        error,
+        r#type: "web".to_string(),
+        metrics: HashMap::from([("_sampling_priority_v1".to_string(), priority)]),
+        ..pb::Span::default()
+    }
+}
+
+/// An errored P0 trace is marked as rescued for every stats owner. Non-errored
+/// P0 traces are forwarded only when the backend owns stats.
 #[tokio::test]
 async fn e2e_error_sampler_rescues_only_errored_p0_traces() {
-    let make_span = |trace_id: u64, error: i32| {
-        let mut span = pb::Span {
-            service: "fake-intake-trace-service".to_string(),
-            name: "web.request".to_string(),
-            resource: "GET /fake".to_string(),
-            trace_id,
-            span_id: trace_id,
-            parent_id: 0,
-            start: STATS_SPAN_START_NS,
-            duration: 5_000_000,
-            error,
-            r#type: "web".to_string(),
-            ..pb::Span::default()
-        };
-        span.metrics
-            .insert("_sampling_priority_v1".to_string(), 0.0);
-        span
+    // (owner, extension stats enabled, tracer computed stats, forwarded count)
+    let cases = [
+        ("backend", false, false, 2),
+        ("extension", true, false, 1),
+        ("tracer", false, true, 1),
+        ("tracer-precedence", true, true, 1),
+    ];
+
+    for (owner, compute_on_extension, client_computed_stats, forwarded_count) in cases {
+        let rescued_trace_id = 1;
+        let dropped_trace_id = 2;
+        let outcome = run_processor_pipeline_with_traces(
+            compute_on_extension,
+            client_computed_stats,
+            vec![
+                vec![sampled_root_span(rescued_trace_id, 0.0, 1)],
+                vec![sampled_root_span(dropped_trace_id, 0.0, 0)],
+            ],
+        )
+        .await;
+
+        let captured_spans: Vec<&pb::Span> = captured_trace_spans(&outcome.traces).collect();
+        assert_eq!(
+            captured_spans.len(),
+            forwarded_count,
+            "unexpected forwarded count (owner={owner})"
+        );
+        assert!(
+            captured_spans
+                .iter()
+                .filter(|s| s.trace_id != rescued_trace_id)
+                .all(|s| !s.metrics.contains_key("_dd.errors_sr"))
+        );
+
+        let rescued_span = captured_spans
+            .iter()
+            .find(|s| s.trace_id == rescued_trace_id)
+            .expect("rescued trace present");
+        assert!(
+            rescued_span.metrics.contains_key("_dd.errors_sr"),
+            "the rescued root span must carry its error sampling rate (owner={owner})",
+        );
+    }
+}
+
+/// Sampled-out chunks are filtered from the trace intake whenever stats are computed
+/// before the backend, by either the extension or the tracer. The backend-owned
+/// stats path preserves its existing forwarding behavior.
+#[tokio::test]
+async fn e2e_sampled_out_chunks_filtered_by_stats_owner() {
+    // (owner label, lambda_extension_compute_stats, client_computed_stats, expected_trace_ids)
+    let cases = [
+        ("backend", false, false, &[1, 2, 3][..]),
+        ("extension", true, false, &[1][..]),
+        ("tracer", false, true, &[1][..]),
+        ("tracer-precedence", true, true, &[1][..]),
+    ];
+
+    for (owner, compute_on_extension, client_computed_stats, expected_trace_ids) in cases {
+        // kept (priority 1), auto-dropped (priority 0), explicit drop (priority -1)
+        let outcome = run_processor_pipeline_with_traces(
+            compute_on_extension,
+            client_computed_stats,
+            vec![
+                vec![sampled_root_span(1, 1.0, 0)],
+                vec![sampled_root_span(2, 0.0, 0)],
+                vec![sampled_root_span(3, -1.0, 0)],
+            ],
+        )
+        .await;
+
+        let mut captured_trace_ids: Vec<u64> = captured_trace_spans(&outcome.traces)
+            .map(|span| span.trace_id)
+            .collect();
+        captured_trace_ids.sort_unstable();
+        assert_eq!(
+            captured_trace_ids, expected_trace_ids,
+            "unexpected intake contents (owner={owner})"
+        );
+
+        if compute_on_extension && client_computed_stats {
+            assert!(
+                outcome.stats.is_empty(),
+                "tracer-owned stats must not be computed again by the extension (owner={owner})"
+            );
+            assert!(
+                captured_compute_stats(&outcome.traces).is_none(),
+                "tracer-owned stats must not request backend computation (owner={owner})"
+            );
+        }
+    }
+}
+
+/// A sampling decision maker in span meta is promoted into the chunk tags that
+/// reach the intake, and the source span meta is left intact. Uses a normally
+/// kept positive-priority trace and no special config.
+#[tokio::test]
+async fn e2e_decision_maker_promoted_into_chunk_tags() {
+    const DECISION_MAKER_TAG: &str = "_dd.p.dm";
+    let trace_id = 0x3333_3333_3333_3333;
+
+    let mut span = pb::Span {
+        service: "fake-intake-trace-service".to_string(),
+        name: "web.request".to_string(),
+        resource: "GET /fake".to_string(),
+        trace_id,
+        span_id: 0x4444_4444_4444_4444,
+        parent_id: 0,
+        start: STATS_SPAN_START_NS,
+        duration: 5_000_000,
+        error: 0,
+        r#type: "web".to_string(),
+        ..pb::Span::default()
     };
+    span.metrics.insert("_top_level".to_string(), 1.0);
+    span.metrics
+        .insert("_sampling_priority_v1".to_string(), 1.0);
+    span.meta
+        .insert(DECISION_MAKER_TAG.to_string(), "-4".to_string());
 
-    let rescued_trace_id = 1;
-    let dropped_trace_id = 2;
-    let outcome = run_processor_pipeline_with_traces(
-        true,
-        false,
-        vec![
-            vec![make_span(rescued_trace_id, 1)],
-            vec![make_span(dropped_trace_id, 0)],
-        ],
-    )
-    .await;
+    let outcome = run_processor_pipeline_with_traces(true, false, vec![vec![span]]).await;
 
-    let captured_spans: Vec<&pb::Span> = outcome
+    let chunk = outcome
         .traces
+        .iter()
+        .flat_map(|p| &p.tracer_payloads)
+        .flat_map(|tp| &tp.chunks)
+        .find(|c| c.spans.iter().any(|s| s.trace_id == trace_id))
+        .expect("the trace must reach the intake");
+    assert_eq!(
+        chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+        Some("-4"),
+        "the decision maker must be promoted into the chunk tags"
+    );
+    assert_eq!(
+        chunk.spans[0]
+            .meta
+            .get(DECISION_MAKER_TAG)
+            .map(String::as_str),
+        Some("-4"),
+        "the source span meta must be left intact"
+    );
+}
+
+fn error_sampler_span(
+    trace_id: u64,
+    priority: f64,
+    error: i32,
+    decision_maker: Option<&str>,
+) -> pb::Span {
+    let mut span = sampled_root_span(trace_id, priority, error);
+    span.metrics.insert("_top_level".to_string(), 1.0);
+    if let Some(decision_maker) = decision_maker {
+        span.meta
+            .insert("_dd.p.dm".to_string(), decision_maker.to_string());
+    }
+    span
+}
+
+fn captured_trace_spans(traces: &[pb::AgentPayload]) -> impl Iterator<Item = &pb::Span> {
+    traces
         .iter()
         .flat_map(|payload| &payload.tracer_payloads)
         .flat_map(|payload| &payload.chunks)
         .flat_map(|chunk| &chunk.spans)
+}
+
+/// APMSVLS-674: with `error_rare_sample_tracer_drop` enabled, an errored tracer
+/// rule drop (priority -1, no decision maker) is rescued and reaches the intake
+/// with `_dd.errors_sr` for every stats owner. Errored manual drops (decision maker
+/// "-4") and nonerrored drops are not rescued, but still forwarded on the backend
+/// stats path. All inputs remain represented in extension-computed stats.
+#[tokio::test]
+async fn e2e_error_rare_sample_tracer_drop_rescues_tracer_drops_selectively() {
+    // (owner, extension stats enabled, tracer computed stats, forwarded count)
+    let cases = [
+        ("backend", false, false, 4),
+        ("extension", true, false, 2),
+        ("tracer", false, true, 2),
+        ("tracer-precedence", true, true, 2),
+    ];
+
+    for (owner, compute_on_extension, client_computed_stats, forwarded_count) in cases {
+        let rescued_trace_id = 1; // errored tracer rule drop
+        let manual_drop_trace_id = 2; // errored manual tracer drop
+        let nonerrored_trace_id = 3; // nonerrored tracer rule drop
+        let kept_trace_id = 4; // normal priority-1 trace
+
+        let outcome = run_processor_pipeline_with_settings(
+            compute_on_extension,
+            client_computed_stats,
+            true,
+            vec![
+                vec![error_sampler_span(rescued_trace_id, -1.0, 1, None)],
+                vec![error_sampler_span(
+                    manual_drop_trace_id,
+                    -1.0,
+                    1,
+                    Some("-4"),
+                )],
+                vec![error_sampler_span(nonerrored_trace_id, -1.0, 0, None)],
+                vec![error_sampler_span(kept_trace_id, 1.0, 0, None)],
+            ],
+        )
+        .await;
+
+        let captured_spans: Vec<_> = captured_trace_spans(&outcome.traces).collect();
+        assert_eq!(
+            captured_spans.len(),
+            forwarded_count,
+            "unexpected forwarded count (owner={owner})"
+        );
+        assert!(
+            captured_spans
+                .iter()
+                .any(|span| span.trace_id == kept_trace_id),
+            "normally kept trace must reach intake (owner={owner})"
+        );
+
+        let rescued_root = captured_spans
+            .iter()
+            .find(|span| span.trace_id == rescued_trace_id)
+            .expect("rescued trace present");
+        assert!(
+            rescued_root.metrics.contains_key("_dd.errors_sr"),
+            "the rescued root span must carry its error sampling rate (owner={owner})",
+        );
+
+        assert!(
+            captured_spans
+                .iter()
+                .filter(|s| s.trace_id != rescued_trace_id)
+                .all(|s| !s.metrics.contains_key("_dd.errors_sr"))
+        );
+
+        // Dropped inputs must still be accounted for in stats, but only when the
+        // extension computes them: with tracer-owned stats the extension
+        // suppresses its own stats generation entirely.
+        if compute_on_extension && !client_computed_stats {
+            let grouped = captured_grouped_stats(&outcome.stats);
+            let total_hits: u64 = grouped.iter().map(|g| g.hits).sum();
+            let total_errors: u64 = grouped.iter().map(|g| g.errors).sum();
+            assert_eq!(
+                total_hits, 4,
+                "all traces must be represented in stats (owner={owner})"
+            );
+            assert_eq!(
+                total_errors, 2,
+                "both errored traces must be counted (owner={owner})"
+            );
+        } else {
+            assert!(
+                outcome.stats.is_empty(),
+                "extension must not emit stats for another stats owner (owner={owner})"
+            );
+        }
+    }
+}
+
+/// APMSVLS-674 control: with the feature disabled (shipping default), the
+/// errored tracer rule drop is not rescued.
+#[tokio::test]
+async fn e2e_error_rare_sample_tracer_drop_feature_off_leaves_tracer_drops_dropped() {
+    let outcome = run_processor_pipeline_with_settings(
+        true,
+        false,
+        false,
+        vec![
+            vec![error_sampler_span(1, -1.0, 1, None)], // errored tracer rule drop
+            vec![error_sampler_span(4, 1.0, 0, None)],  // normally kept trace
+        ],
+    )
+    .await;
+
+    let captured_trace_ids: Vec<u64> = captured_trace_spans(&outcome.traces)
+        .map(|span| span.trace_id)
         .collect();
     assert_eq!(
-        captured_spans.len(),
-        1,
-        "only the rescued trace reaches intake"
-    );
-
-    let rescued_span = captured_spans[0];
-    assert_eq!(rescued_span.trace_id, rescued_trace_id);
-    assert!(
-        rescued_span.metrics.contains_key("_dd.errors_sr"),
-        "the rescued root span must carry its error sampling rate",
-    );
-    assert!(
-        captured_spans
-            .iter()
-            .all(|span| span.trace_id != dropped_trace_id),
-        "the non-errored P0 trace must not reach intake",
+        captured_trace_ids,
+        vec![4],
+        "with the feature off, only the normally kept trace reaches intake"
     );
 }
 

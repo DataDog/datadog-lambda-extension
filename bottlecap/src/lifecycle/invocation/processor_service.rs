@@ -831,7 +831,7 @@ mod tests {
         use std::collections::HashMap;
         use tokio::time::{Duration, timeout};
 
-        let error_sampler = trace_processor::new_error_sampler(false);
+        let error_sampler = trace_processor::new_error_sampler(0.0);
 
         let timeout_dur = Duration::from_millis(500);
 
@@ -841,8 +841,9 @@ mod tests {
         let trace_sender = Arc::new(SendingTraceProcessor {
             appsec: None,
             processor: Arc::new(ServerlessTraceProcessor {
-                obfuscation_config: Arc::new(ObfuscationConfig::new().expect("ObfuscationConfig")),
+                obfuscation_config: Arc::new(ObfuscationConfig::default()),
                 error_sampler,
+                error_rare_sample_tracer_drop: false,
             }),
             trace_tx: tokio::sync::mpsc::channel(1).0,
             stats_generator: Arc::new(StatsGenerator::new(concentrator)),

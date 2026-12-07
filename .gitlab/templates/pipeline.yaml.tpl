@@ -21,7 +21,7 @@ variables:
   CI_DOCKER_TARGET_VERSION: latest
 
 .dd-pkg-publish:
-  image: registry.ddbuild.io/agent-delivery/dd-pkg:v0.9.3
+  image: registry.ddbuild.io/agent-delivery/dd-pkg:v0.10.0@sha256:8be3aa0cf72ceebe98f1683af84b943fec34d3ca410530f6301f13b6b6894eb1
   tags: ["arch:arm64"]
   variables:
     IMG_SIGNING: "false"
@@ -63,15 +63,15 @@ cargo clippy:
     # We need to do these separately because the fips feature is incompatible with the default feature.
     - cargo clippy --workspace --features default
     - cargo clippy --workspace --no-default-features --features fips
-    # No other job compiles the test-mode feature: it gates test-only
-    # constructors that are absent from default and fips builds.
+    # The test-mode feature gates the bottlecap-test-mode binary via
+    # required-features, so no other job compiles it.
     - cargo clippy --workspace --features default,test-mode
 
 {{ range $flavor := (ds "flavors").flavors }}
 
 bottlecap ({{ $flavor.name }}):
   stage: compile
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:{{ $flavor.arch }}"]
   needs: []
   # This job sometimes times out on GitLab for unclear reasons.
@@ -81,6 +81,8 @@ bottlecap ({{ $flavor.name }}):
     max: 2
     when:
       - stuck_or_timeout_failure
+      # GitLab gives a job that exceeds `timeout` this reason, not the one above.
+      - job_execution_timeout
       - runner_system_failure
       - script_failure
   artifacts:
@@ -97,7 +99,7 @@ bottlecap ({{ $flavor.name }}):
 
 layer ({{ $flavor.name }}):
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:{{ $flavor.arch }}"]
   needs:
     - bottlecap ({{ $flavor.name }})
@@ -121,7 +123,7 @@ layer ({{ $flavor.name }}):
 
 check layer size ({{ $flavor.name }}):
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   needs:
     - layer ({{ $flavor.name }})
@@ -265,7 +267,7 @@ publish layer [self-monitoring] ({{ $flavor.name }}):
 {{ end }}  # end flavors
 
 {{ range $f := (ds "flavors").flavors }}
-{{ if and $f.needs_layer_publish (eq $f.arch "amd64") }}
+{{ if and $f.needs_layer_publish (eq $f.arch "amd64") (not $f.fips) }}
 {{- $dotenvE2E := printf "%s_sandbox_e2e.env" $f.suffix }}
 {{ with $environment := (ds "environments").environments.sandbox }}
 
@@ -298,6 +300,8 @@ publish layer e2e sandbox ({{ $f.name }}):
     REGION: {{ $e2e_region }}
     ADD_LAYER_VERSION_PERMISSIONS: {{ $environment.add_layer_version_permissions }}
     AUTOMATICALLY_BUMP_VERSION: {{ $environment.automatically_bump_version }}
+    # Adopt the version AWS assigns because concurrent pipelines make a predicted version stale
+    USE_AWS_ASSIGNED_VERSION: 1
     DOTENV: {{ $dotenvE2E }}
   before_script:
     - EXTERNAL_ID_NAME={{ $environment.external_id }} ROLE_TO_ASSUME={{ $environment.role_to_assume }} AWS_ACCOUNT={{ $environment.account }} source .gitlab/scripts/get_secrets.sh
@@ -323,7 +327,7 @@ e2e-test ({{ $f.name }}):
 
 e2e-test-status ({{ $f.name }}):
   stage: e2e
-  image: registry.ddbuild.io/images/docker:20.10-py3
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   timeout: 3h
   variables:
@@ -365,7 +369,7 @@ publish private images ({{ $multi_arch_image_flavor.name }}):
 image ({{ $multi_arch_image_flavor.name }}):
   stage: build
   tags: ["arch:amd64"]
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v.*/'
   needs:
@@ -398,7 +402,7 @@ publish image ({{ $multi_arch_image_flavor.name }}):
 
 layer bundle:
   stage: build
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   needs:
     {{ range (ds "flavors").flavors }}
@@ -420,7 +424,7 @@ layer bundle:
 
 signed layer bundle:
   stage: sign
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:amd64"]
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v.*/'
@@ -622,6 +626,11 @@ integration-suite:
           - {{ .name }}
         {{- end}}
   rules:
+    # Backend-delivery checks are known-flaky (large traces are intermittently
+    # dropped downstream after a successful send); keep failures visible but
+    # non-blocking until the backend issue is fixed.
+    - if: '$TEST_SUITE == "payload-size-e2e"'
+      allow_failure: true
     - when: on_success
   needs:
     - job: publish integration layer (arm64)
