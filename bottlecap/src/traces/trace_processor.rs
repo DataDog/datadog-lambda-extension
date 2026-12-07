@@ -15,17 +15,21 @@ use crate::traces::{
     LAMBDA_RUNTIME_URL_PREFIX, LAMBDA_STATSD_URL_PREFIX,
 };
 use async_trait::async_trait;
+use datadog_agent_trace_sampler::{
+    ErrorSamplerConfig, ErrorSamplerMode, ErrorsSampler, SampleDecision, SpanView, TraceView,
+};
 use libdd_common::Endpoint;
-use libdd_trace_obfuscation::obfuscate::obfuscate_span;
+use libdd_trace_obfuscation::obfuscate::obfuscate_pb_span;
 use libdd_trace_obfuscation::obfuscation_config;
 use libdd_trace_protobuf::pb;
 use libdd_trace_protobuf::pb::Span;
-use libdd_trace_utils::send_data::{Compression, SendDataBuilder};
-use libdd_trace_utils::send_with_retry::{RetryBackoffType, RetryStrategy};
+use libdd_trace_utils::send_data::SendDataBuilder;
+use libdd_trace_utils::send_with_retry::{CompressionStrategy, RetryBackoffType, RetryStrategy};
 use libdd_trace_utils::trace_utils::{self};
 use libdd_trace_utils::tracer_header_tags;
 use libdd_trace_utils::tracer_payload::{TraceChunkProcessor, TracerPayloadCollection};
 use regex::Regex;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -58,10 +62,205 @@ impl StatsComputedBy {
     }
 }
 
+/// Value within `DD_APM_FEATURES` that widens error rescue to include chunks the
+/// tracer dropped itself, matching the Go agent feature of the same name.
+pub const ERROR_RARE_SAMPLE_TRACER_DROP: &str = "error_rare_sample_tracer_drop";
+
+/// Span meta and chunk tag carrying which party made the sampling decision.
+/// "sampling mechanism" aka "decision maker"
+const DECISION_MAKER_TAG: &str = "_dd.p.dm";
+
+/// Sampling mechanism value meaning the tracer dropped the trace manually
+/// (Go agent `manualSampling`).
+const MANUAL_SAMPLING_DECISION_MAKER: &str = "-4";
+
+/// Sampling priority for a tracer's explicit user (manual) drop.
+const USER_DROP_PRIORITY: i32 = -1;
+
+/// Returns true when `config.apm_features` contains
+/// [`ERROR_RARE_SAMPLE_TRACER_DROP`].
+///
+/// `DD_APM_FEATURES` is split on commas when one is present, otherwise on
+/// spaces, and matching is exact per entry.
+#[must_use]
+pub fn error_rare_sample_tracer_drop_enabled(config: &config::Config) -> bool {
+    config
+        .apm_features
+        .iter()
+        .any(|feature| feature == ERROR_RARE_SAMPLE_TRACER_DROP)
+}
+
 #[derive(Clone)]
 #[allow(clippy::module_name_repetitions)]
 pub struct ServerlessTraceProcessor {
     pub obfuscation_config: Arc<obfuscation_config::ObfuscationConfig>,
+    /// Rescues errored chunks independently of stats ownership. Shared across
+    /// invocations so the `RateLimited` budget and rolling window span the whole
+    /// execution environment; a std Mutex rather than tokio because
+    /// `process_traces` is synchronous.
+    pub error_sampler: Arc<std::sync::Mutex<ErrorsSampler>>,
+    /// Whether `DD_APM_FEATURES` enables [`ERROR_RARE_SAMPLE_TRACER_DROP`]. When
+    /// true, chunks with a negative priority are rescued like `AutoDrop` chunks
+    /// unless they are an explicit tracer manual drop (priority -1 with decision
+    /// maker "-4"), matching the Go agent.
+    pub error_rare_sample_tracer_drop: bool,
+}
+
+/// Borrow-only view of a span for the error sampler.
+fn span_view(span: &Span) -> SpanView<'_> {
+    SpanView {
+        service: &span.service,
+        name: &span.name,
+        resource: &span.resource,
+        error: span.error != 0,
+        http_status_code: span.meta.get("http.status_code").map(String::as_str),
+        error_type: span.meta.get("error.type").map(String::as_str),
+    }
+}
+
+/// Builds the error sampler's configuration with the extension's fixed policy:
+/// rate-limited rescue with the given budget and no extra sampling.
+///
+/// All three fields are set explicitly so a change to the crate's defaults
+/// cannot silently change bottlecap behavior.
+#[must_use]
+pub fn error_sampler_config(target_tps: f64) -> ErrorSamplerConfig {
+    ErrorSamplerConfig {
+        mode: ErrorSamplerMode::RateLimited,
+        target_tps,
+        extra_sample_rate: 1.0,
+    }
+}
+
+/// Builds the error sampler as the extension ships it: rate-limited rescue with
+/// the given budget.
+///
+/// The rolling window is driven by the wall-clock seconds passed on each call,
+/// so a freeze/thaw gap expires stale counters. Stored per-signature rates are
+/// not reset by a gap: they are recomputed only when a rescue candidate arrives
+/// in a new 5s bucket, a throttled signature recovers by at most 20% per
+/// recomputation, and the lowest stored rate also caps unseen signatures
+/// (inherited from the Go agent). A budget `<= 0` disables rescue; see
+/// [`crate::config::LambdaConfig::apm_error_tps`] for the caveats.
+#[must_use]
+pub fn new_error_sampler(target_tps: f64) -> Arc<std::sync::Mutex<ErrorsSampler>> {
+    Arc::new(std::sync::Mutex::new(ErrorsSampler::new(
+        error_sampler_config(target_tps),
+    )))
+}
+
+impl ServerlessTraceProcessor {
+    /// Marks rescued error chunks for every stats owner. When `drop_sampled_out`
+    /// is true, also removes rejected chunks and any payload left without chunks.
+    /// `SamplerPriority::None` (-128) means no explicit priority was set and is kept.
+    fn sample_and_filter_chunks(
+        &self,
+        tracer_payloads: &mut Vec<pb::TracerPayload>,
+        drop_sampled_out: bool,
+    ) {
+        // Read once up front so non-errored and explicitly-dropped chunks never
+        // touch the lock. Recover through poisoning: the sampler holds only
+        // rolling-window counters, so a partially updated bucket is far cheaper
+        // than disabling error rescue for the rest of the sandbox's life.
+        let rescue_enabled = !self
+            .error_sampler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_disabled();
+        // Only RateLimited's rolling window reads the clock, and only rescue
+        // candidates reach it.
+        let now_secs: i64 = if rescue_enabled {
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs()
+                .try_into()
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        for tp in tracer_payloads.iter_mut() {
+            // The sampler keys its per-signature rate limits on the env the
+            // tracer reported for this payload, as the Agent does.
+            let env = tp.env.as_str();
+            tp.chunks.retain_mut(|chunk| {
+                if chunk.priority > 0 || chunk.priority == SamplerPriority::None as i32 {
+                    return true;
+                }
+                // With `error_rare_sample_tracer_drop` only a manual drop is
+                // honored; other dropped chunks become rescue candidates, as
+                // the Agent does with the feature enabled.
+                if chunk.priority < 0
+                    && (!self.error_rare_sample_tracer_drop || Self::is_manual_tracer_drop(chunk))
+                {
+                    return !drop_sampled_out;
+                }
+                if !rescue_enabled {
+                    return !drop_sampled_out;
+                }
+                // Consult the sampler even when rejected chunks must be forwarded.
+                self.rescue_error_chunk(chunk, env, now_secs) || !drop_sampled_out
+            });
+        }
+        if drop_sampled_out {
+            tracer_payloads.retain(|tp| !tp.chunks.is_empty());
+        }
+    }
+
+    /// Whether the chunk is an explicit tracer manual drop: priority exactly -1
+    /// with decision maker "-4", matching the Go agent's `isManualUserDrop`.
+    /// The decision maker must already be in the chunk tags; the promotion from
+    /// span metadata happens in [`ChunkProcessor::process`].
+    fn is_manual_tracer_drop(chunk: &pb::TraceChunk) -> bool {
+        chunk.priority == USER_DROP_PRIORITY
+            && chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str)
+                == Some(MANUAL_SAMPLING_DECISION_MAKER)
+    }
+
+    /// Consult the error sampler for a chunk that would otherwise be dropped.
+    /// Returns `true` to keep (rescue) the chunk. Only errored
+    /// traces are candidates; on a keep, stamps `_dd.errors_sr` on the root span.
+    fn rescue_error_chunk(&self, chunk: &mut pb::TraceChunk, env: &str, now_secs: i64) -> bool {
+        // Only errored traces are rescue candidates (matches the Go agent, which
+        // only routes error traces through the ErrorTPS ScoreSampler). An error
+        // anywhere in the chunk counts, not just on the root span. Checked before
+        // the root-span search because non-errored chunks are the common case on
+        // this path.
+        if !chunk.spans.iter().any(|s| s.error != 0) {
+            return false;
+        }
+        let Ok(root_idx) = trace_utils::get_root_span_index(&chunk.spans) else {
+            return false; // no identifiable root span
+        };
+
+        // Scoped so the views release their borrow of chunk.spans before the
+        // `_dd.errors_sr` mutation below.
+        let decision = {
+            let root = &chunk.spans[root_idx];
+            let views = chunk.spans.iter().map(span_view).collect::<Vec<SpanView>>();
+            let trace = TraceView {
+                env,
+                trace_id: root.trace_id,
+                root_index: root_idx,
+                root_global_sample_rate: root.metrics.get("_sample_rate").copied().unwrap_or(1.0),
+                spans: &views,
+            };
+            self.error_sampler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sample(now_secs, &trace)
+        };
+
+        match decision {
+            SampleDecision::Keep { errors_sr } => {
+                if let Some(root) = chunk.spans.get_mut(root_idx) {
+                    root.metrics.insert("_dd.errors_sr".to_string(), errors_sr);
+                }
+                true
+            }
+            SampleDecision::Drop => false,
+        }
+    }
 }
 
 struct ChunkProcessor {
@@ -69,13 +268,30 @@ struct ChunkProcessor {
     obfuscation_config: Arc<obfuscation_config::ObfuscationConfig>,
     tags_provider: Arc<provider::Provider>,
     span_pointers: Option<Vec<SpanPointer>>,
-    /// Whether the tracer signaled (via `Datadog-Client-Computed-Stats`) that it already
-    /// computed trace stats client-side. Used to decide whether to stamp `_dd.compute_stats`.
-    client_computed_stats: bool,
+    /// Resolved once per request by the caller; used to decide whether to stamp
+    /// `_dd.compute_stats`.
+    stats_computed_by: StatsComputedBy,
 }
 
 impl TraceChunkProcessor for ChunkProcessor {
     fn process(&mut self, chunk: &mut pb::TraceChunk, root_span_index: usize) {
+        // Promote the decision maker from span metadata into chunk tags before
+        // filtering can remove the span that carries it. Bottlecap's pinned
+        // normalization copies priority and origin but not the decision maker;
+        // the Go agent's `setChunkAttributes` performs the same promotion.
+        // First span carrying the key wins; an existing chunk tag takes
+        // precedence and span meta is left intact.
+        if !chunk.tags.contains_key(DECISION_MAKER_TAG)
+            && let Some(decision_maker) = chunk
+                .spans
+                .iter()
+                .find_map(|span| span.meta.get(DECISION_MAKER_TAG))
+        {
+            chunk
+                .tags
+                .insert(DECISION_MAKER_TAG.to_string(), decision_maker.clone());
+        }
+
         if let Some(root_span) = chunk.spans.get(root_span_index)
             && filter_span_by_tags(root_span, &self.config)
         {
@@ -87,12 +303,7 @@ impl TraceChunkProcessor for ChunkProcessor {
             .spans
             .retain(|span| !filter_span_from_lambda_library_or_runtime(span));
 
-        // The stats-routing decision depends only on config and the per-request
-        // client_computed_stats flag, so resolve it once instead of per span.
-        let stamp_compute_stats = StatsComputedBy::resolve(
-            self.config.ext.lambda_extension_compute_stats,
-            self.client_computed_stats,
-        ) == StatsComputedBy::Backend;
+        let stamp_compute_stats = self.stats_computed_by == StatsComputedBy::Backend;
 
         for span in &mut chunk.spans {
             // Service name could be incorrectly set to 'aws.lambda'
@@ -141,7 +352,7 @@ impl TraceChunkProcessor for ChunkProcessor {
             span.meta.insert("origin".to_string(), "lambda".to_string());
             span.meta
                 .insert("_dd.origin".to_string(), "lambda".to_string());
-            obfuscate_span(span, &self.obfuscation_config);
+            obfuscate_pb_span(span, &self.obfuscation_config);
         }
 
         if let Some(span) = chunk.spans.get_mut(root_span_index) {
@@ -355,14 +566,37 @@ fn filter_span_from_lambda_library_or_runtime(span: &Span) -> bool {
         return true;
     }
 
-    if span.name == "dns.lookup"
-        || span.resource == DNS_LOCAL_HOST_ADDRESS_URL_PREFIX
+    if span.resource == DNS_LOCAL_HOST_ADDRESS_URL_PREFIX
         || span.resource == DNS_NON_ROUTABLE_ADDRESS_URL_PREFIX
     {
         return true;
     }
 
+    // Only lookups of internal hosts are dropped; customer lookups are kept.
+    if span.name == "dns.lookup"
+        && (is_internal_address(&span.resource)
+            || span
+                .meta
+                .get("dns.address")
+                .is_some_and(|address| is_internal_address(address)))
+    {
+        return true;
+    }
+
     false
+}
+
+/// Loopback, unspecified, `localhost`, or the X-Ray daemon address.
+fn is_internal_address(address: &str) -> bool {
+    if address.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    address.parse::<IpAddr>().is_ok_and(|ip| {
+        let ip = ip.to_canonical();
+        ip.is_loopback()
+            || ip.is_unspecified()
+            || AWS_XRAY_DAEMON_ADDRESS_URL_PREFIX.parse::<IpAddr>().ok() == Some(ip)
+    })
 }
 
 #[allow(clippy::module_name_repetitions)]
@@ -391,6 +625,12 @@ impl TraceProcessor for ServerlessTraceProcessor {
         body_size: usize,
         span_pointers: Option<Vec<SpanPointer>>,
     ) -> (Option<SendDataBuilderInfo>, TracerPayloadCollection) {
+        // Who computes stats drives both the `_dd.compute_stats` stamp below and the
+        // sampled-out filtering further down, so resolve it once for this request.
+        let stats_computed_by = StatsComputedBy::resolve(
+            config.ext.lambda_extension_compute_stats,
+            header_tags.generic.client_computed_stats,
+        );
         let mut payload = trace_utils::collect_pb_trace_chunks(
             traces,
             &header_tags,
@@ -399,7 +639,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 obfuscation_config: self.obfuscation_config.clone(),
                 tags_provider: tags_provider.clone(),
                 span_pointers,
-                client_computed_stats: header_tags.client_computed_stats,
+                stats_computed_by,
             },
             true, // send agentless since we are the agent
         )
@@ -437,21 +677,12 @@ impl TraceProcessor for ServerlessTraceProcessor {
             }
         };
 
-        // Remove sampled-out chunks so they won't be sent to Datadog.
-        // Sampled-out chunks are preserved in payloads_for_stats above so their
-        // stats are still counted. SamplerPriority::None (-128) means no explicit priority
-        // was set and the trace is kept; drop priorities are SamplerPriority::AutoDrop (0)
-        // and UserDrop (-1, not represented in SamplerPriority).
-        if config.ext.lambda_extension_compute_stats
-            && let TracerPayloadCollection::V07(ref mut tracer_payloads) = payload
-        {
-            for tp in tracer_payloads.iter_mut() {
-                tp.chunks.retain(|chunk| {
-                    chunk.priority > 0 || chunk.priority == SamplerPriority::None as i32
-                });
-            }
-            tracer_payloads.retain(|tp| !tp.chunks.is_empty());
-            if tracer_payloads.is_empty() {
+        // Rescue is independent of stats ownership. Preserve the pre-rescue stats
+        // snapshot and existing forwarding behavior when the backend owns stats.
+        let drop_sampled_out = stats_computed_by != StatsComputedBy::Backend;
+        if let TracerPayloadCollection::V07(ref mut tracer_payloads) = payload {
+            self.sample_and_filter_chunks(tracer_payloads, drop_sampled_out);
+            if drop_sampled_out && tracer_payloads.is_empty() {
                 return (None, payloads_for_stats);
             }
         }
@@ -470,7 +701,9 @@ impl TraceProcessor for ServerlessTraceProcessor {
 
         // Move original payload into builder (no clone needed)
         let builder = SendDataBuilder::new(body_size, payload, header_tags, &endpoint)
-            .with_compression(Compression::Zstd(config.apm_config_compression_level))
+            .with_compression(CompressionStrategy::Zstd {
+                level: config.apm_config_compression_level,
+            })
             .with_retry_strategy(RetryStrategy::new(
                 1,
                 100,
@@ -530,31 +763,32 @@ impl SendingTraceProcessor {
                 };
 
                 let (finalized, ctx) = appsec.process_span(span);
-                if  finalized {
+                if finalized {
                     Some(trace)
-                } else if let Some(ctx) = ctx{
-                    debug!("TRACE_PROCESSOR | Holding trace for App & API Protection additional data");
-                    ctx.hold_trace(trace, SendingTraceProcessor{ appsec:  None, processor: self.processor.clone(), trace_tx: self.trace_tx.clone(), stats_generator: self.stats_generator.clone() }, HoldArguments{
-                        config:Arc::clone(&config),
-                        tags_provider:Arc::clone(&tags_provider),
+                } else if let Some(ctx) = ctx {
+                    debug!(
+                        "TRACE_PROCESSOR | Holding trace for App & API Protection additional data"
+                    );
+                    // Same sender, minus the App & API Protection processor, so the held
+                    // trace is not re-held when it is flushed.
+                    let sender = SendingTraceProcessor {
+                        appsec: None,
+                        ..self.clone()
+                    };
+                    let args = HoldArguments {
+                        config: Arc::clone(&config),
+                        tags_provider: Arc::clone(&tags_provider),
                         body_size,
-                        span_pointers:span_pointers.clone(),
-                        tracer_header_tags_lang: header_tags.lang.to_string(),
-                        tracer_header_tags_lang_version: header_tags.lang_version.to_string(),
-                        tracer_header_tags_lang_interpreter: header_tags.lang_interpreter.to_string(),
-                        tracer_header_tags_lang_vendor: header_tags.lang_vendor.to_string(),
-                        tracer_header_tags_tracer_version: header_tags.tracer_version.to_string(),
-                        tracer_header_tags_container_id: header_tags.container_id.to_string(),
-                        tracer_header_tags_client_computed_top_level: header_tags.client_computed_top_level,
-                        tracer_header_tags_client_computed_stats: header_tags.client_computed_stats,
-                        tracer_header_tags_dropped_p0_traces: header_tags.dropped_p0_traces,
-                        tracer_header_tags_dropped_p0_spans: header_tags.dropped_p0_spans,
-                    });
+                        span_pointers: span_pointers.clone(),
+                        header_tags: OwnedTracerHeaderTags::from(header_tags.clone()),
+                    };
+                    ctx.hold_trace(trace, sender, args);
                     None
                 } else {
                     Some(trace)
                 }
-            }).collect()
+            })
+            .collect()
         } else {
             traces
         };
@@ -565,7 +799,7 @@ impl SendingTraceProcessor {
         }
 
         // Capture before `header_tags` is moved into process_traces below.
-        let client_computed_stats = header_tags.client_computed_stats;
+        let client_computed_stats = header_tags.generic.client_computed_stats;
 
         let (payload, processed_traces) = self.processor.process_traces(
             config.clone(),
@@ -596,6 +830,13 @@ impl SendingTraceProcessor {
         }
         Ok(())
     }
+}
+
+/// Error sampler with the default budget, for constructing
+/// `ServerlessTraceProcessor` in tests.
+#[cfg(test)]
+pub(crate) fn default_error_sampler() -> Arc<std::sync::Mutex<ErrorsSampler>> {
+    new_error_sampler(crate::config::DEFAULT_APM_ERROR_TPS)
 }
 
 #[cfg(test)]
@@ -642,6 +883,52 @@ mod tests {
         let provider = Provider::new(config, LAMBDA_RUNTIME_SLUG.to_string(), &metadata);
         Arc::new(provider)
     }
+
+    fn create_compute_stats_config() -> Arc<Config> {
+        create_compute_stats_config_with(true)
+    }
+
+    fn create_compute_stats_config_with(lambda_extension_compute_stats: bool) -> Arc<Config> {
+        Arc::new(Config {
+            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
+            ext: crate::config::LambdaConfig {
+                lambda_extension_compute_stats,
+                ..Default::default()
+            },
+            ..Config::default()
+        })
+    }
+
+    fn create_test_processor(
+        config: &Arc<Config>,
+        error_sampler: Arc<std::sync::Mutex<ErrorsSampler>>,
+        error_rare_sample_tracer_drop: bool,
+    ) -> (Arc<Provider>, ServerlessTraceProcessor) {
+        let tags_provider = Arc::new(Provider::new(
+            config.clone(),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let processor = ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler,
+            error_rare_sample_tracer_drop,
+        };
+        (tags_provider, processor)
+    }
+
+    fn create_test_header_tags() -> tracer_header_tags::TracerHeaderTags<'static> {
+        tracer_header_tags::TracerHeaderTags {
+            lang: "rust",
+            lang_version: "1.0",
+            lang_interpreter: "",
+            lang_vendor: "",
+            tracer_version: "1.0",
+            container_id: "",
+            generic: tracer_header_tags::TracerGenericTags::default(),
+        }
+    }
+
     fn create_test_span(
         trace_id: u64,
         span_id: u64,
@@ -713,16 +1000,13 @@ mod tests {
             lang_vendor: "vendor",
             tracer_version: "4.0.0",
             container_id: "33",
-            client_computed_top_level: false,
-            client_computed_stats: false,
-            dropped_p0_traces: 0,
-            dropped_p0_spans: 0,
+            generic: tracer_header_tags::TracerGenericTags::default(),
         };
 
         let trace_processor = ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: default_error_sampler(),
+            error_rare_sample_tracer_drop: false,
         };
         let config = create_test_config();
         let tags_provider = create_tags_provider(config.clone());
@@ -753,6 +1037,7 @@ mod tests {
             env: "test-env".to_string(),
             hostname: String::new(),
             app_version: String::new(),
+            container_debug: None,
         };
 
         let received_payload = if let TracerPayloadCollection::V07(payload) =
@@ -830,6 +1115,85 @@ mod tests {
 
         assert!(span_matches_tag_regex(&span, "env", r"test.*"));
         assert!(!span_matches_tag_regex(&span, "env", r"prod.*"));
+    }
+
+    fn dns_lookup_span(hostname: &str, address: Option<&str>) -> Span {
+        let mut span = Span {
+            name: "dns.lookup".to_string(),
+            resource: hostname.to_string(),
+            ..Default::default()
+        };
+        span.meta
+            .insert("dns.hostname".to_string(), hostname.to_string());
+        if let Some(address) = address {
+            span.meta
+                .insert("dns.address".to_string(), address.to_string());
+        }
+        span
+    }
+
+    #[test]
+    fn test_filter_span_keeps_external_dns_lookup() {
+        for address in [Some("93.184.215.14"), Some("2606:2800:21f:cb07::1"), None] {
+            let span = dns_lookup_span("example.com", address);
+            assert!(
+                !filter_span_from_lambda_library_or_runtime(&span),
+                "expected dns.lookup of example.com ({address:?}) to be kept"
+            );
+        }
+
+        // A hostname that only starts with the X-Ray daemon IP is external.
+        let span = dns_lookup_span("169.254.79.129.example.com", None);
+        assert!(!filter_span_from_lambda_library_or_runtime(&span));
+    }
+
+    #[test]
+    fn test_filter_span_drops_internal_dns_lookup() {
+        let cases = [
+            ("localhost", Some("127.0.0.1")),
+            ("localhost", Some("::1")),
+            ("localhost", Some("::ffff:127.0.0.1")),
+            ("localhost", None),
+            ("my-host", Some("127.0.1.1")),
+            ("my-host", Some("0.0.0.0")),
+            ("my-host", Some("::")),
+            ("my-host", Some("169.254.79.129")),
+            ("my-host", Some("::ffff:169.254.79.129")),
+            ("127.0.0.1", None),
+            ("0.0.0.0", None),
+        ];
+        for (hostname, address) in cases {
+            let span = dns_lookup_span(hostname, address);
+            assert!(
+                filter_span_from_lambda_library_or_runtime(&span),
+                "expected dns.lookup of {hostname} ({address:?}) to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn test_filter_span_non_dns_lookup_behavior_unchanged() {
+        // Dropped before and still dropped.
+        let mut span = Span {
+            name: "tcp.connect".to_string(),
+            resource: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        assert!(filter_span_from_lambda_library_or_runtime(&span));
+        span.resource = "example.com".to_string();
+        span.meta
+            .insert("dns.address".to_string(), "127.0.0.1:8126".to_string());
+        assert!(filter_span_from_lambda_library_or_runtime(&span));
+
+        // Kept before and still kept.
+        let mut span = Span {
+            name: "dns.resolve".to_string(),
+            resource: "localhost".to_string(),
+            ..Default::default()
+        };
+        span.meta
+            .insert("dns.address".to_string(), "::1".to_string());
+        assert!(!filter_span_from_lambda_library_or_runtime(&span));
     }
 
     #[test]
@@ -979,9 +1343,7 @@ mod tests {
 
         let mut processor = ChunkProcessor {
             config: config.clone(),
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
             tags_provider: Arc::new(Provider::new(
                 config,
                 "lambda".to_string(),
@@ -991,7 +1353,7 @@ mod tests {
                 )]),
             )),
             span_pointers: None,
-            client_computed_stats: false,
+            stats_computed_by: StatsComputedBy::Backend,
         };
 
         processor.process(&mut chunk, 0);
@@ -1064,9 +1426,7 @@ mod tests {
 
         let mut processor = ChunkProcessor {
             config: config.clone(),
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
             tags_provider: Arc::new(Provider::new(
                 config,
                 "lambda".to_string(),
@@ -1076,7 +1436,7 @@ mod tests {
                 )]),
             )),
             span_pointers: None,
-            client_computed_stats: false,
+            stats_computed_by: StatsComputedBy::Backend,
         };
 
         processor.process(&mut chunk, 0);
@@ -1148,9 +1508,7 @@ mod tests {
 
         let mut processor = ChunkProcessor {
             config: config.clone(),
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
             tags_provider: Arc::new(Provider::new(
                 config,
                 "lambda".to_string(),
@@ -1160,7 +1518,7 @@ mod tests {
                 )]),
             )),
             span_pointers: None,
-            client_computed_stats: false,
+            stats_computed_by: StatsComputedBy::Backend,
         };
 
         processor.process(&mut chunk, 0);
@@ -1172,58 +1530,562 @@ mod tests {
         );
     }
 
-    /// Verifies that when `lambda_extension_compute_stats` is true, `process_traces`
-    /// filters sampled-out chunks from the backend payload while preserving them in the
-    /// stats collection.
+    /// Verifies that `process_traces` filters sampled-out chunks from the backend
+    /// payload whenever stats are computed before the backend, by either the tracer
+    /// or the extension, while preserving them in the stats collection. The
+    /// backend-owned stats path preserves its existing forwarding behavior.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn test_process_traces_filters_sampled_out_chunks() {
-        use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
+        // (lambda_extension_compute_stats, client_computed_stats, expected_backend_span_count)
+        let cases = [
+            (false, false, 3), // backend owns stats: keep all chunks
+            (true, false, 1),  // extension owns stats: filter
+            (false, true, 1),  // tracer owns stats: filter
+            (true, true, 1),   // tracer owns stats even when extension configured: filter
+        ];
 
-        let config = Arc::new(Config {
-            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
-            ext: crate::config::LambdaConfig {
-                lambda_extension_compute_stats: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        });
-        let tags_provider = Arc::new(Provider::new(
-            config.clone(),
-            "lambda".to_string(),
-            &std::collections::HashMap::from([(
-                "function_arn".to_string(),
-                "test-arn".to_string(),
-            )]),
-        ));
-        let processor = ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
-        };
+        for (compute_on_extension, client_computed_stats, expected_backend_span_count) in cases {
+            let config = create_compute_stats_config_with(compute_on_extension);
+            let (tags_provider, processor) =
+                create_test_processor(&config, default_error_sampler(), false);
+            let mut header_tags = create_test_header_tags();
+            header_tags.generic.client_computed_stats = client_computed_stats;
 
-        let header_tags = tracer_header_tags::TracerHeaderTags {
-            lang: "rust",
-            lang_version: "1.0",
-            lang_interpreter: "",
-            lang_vendor: "",
-            tracer_version: "1.0",
-            container_id: "",
-            client_computed_top_level: false,
-            client_computed_stats: false,
-            dropped_p0_traces: 0,
-            dropped_p0_spans: 0,
-        };
+            // Three traces: kept (priority 1), dropped (priority 0), dropped (priority -1)
+            let traces = vec![
+                vec![make_tracer_drop_span(1, 1.0, 0, None)],
+                vec![make_tracer_drop_span(2, 0.0, 0, None)],
+                vec![make_tracer_drop_span(3, -1.0, 0, None)],
+            ];
 
-        let make_span = |trace_id: u64, priority: Option<f64>| -> pb::Span {
-            let mut metrics = HashMap::new();
-            if let Some(p) = priority {
-                metrics.insert("_sampling_priority_v1".to_string(), p);
+            let (payload_info, stats_collection) =
+                processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
+            let payload_info = payload_info.expect("expected Some payload");
+
+            // Stats collection must include all three traces
+            let stats_span_count = trace_spans(&stats_collection).count();
+            assert_eq!(
+                stats_span_count, 3,
+                "stats must include all traces (compute_on_extension={compute_on_extension}, \
+                 client_computed_stats={client_computed_stats})"
+            );
+
+            let backend_send_data = payload_info.builder.build();
+            let backend_span_count = trace_spans(backend_send_data.get_payloads()).count();
+            assert_eq!(
+                backend_span_count, expected_backend_span_count,
+                "compute_on_extension={compute_on_extension}, \
+                 client_computed_stats={client_computed_stats}"
+            );
+        }
+    }
+
+    /// Error rescue stamps eligible errored P0 chunks for every stats owner.
+    /// Rejected chunks are forwarded only on the backend-owned stats path.
+    /// Priorities and the pre-rescue stats snapshot are never rewritten.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn test_error_sampler_rescues_errored_p0_chunks() {
+        // (owner, extension stats enabled, tracer computed stats, forwarded count)
+        let cases = [
+            ("backend", false, false, 4),
+            ("extension", true, false, 2),
+            ("tracer", false, true, 2),
+            ("tracer-precedence", true, true, 2),
+        ];
+
+        for (owner, compute_on_extension, client_computed_stats, forwarded_count) in cases {
+            let config = create_compute_stats_config_with(compute_on_extension);
+            let (tags_provider, processor) =
+                create_test_processor(&config, default_error_sampler(), false);
+            let mut header_tags = create_test_header_tags();
+            header_tags.generic.client_computed_stats = client_computed_stats;
+
+            // trace 1: kept normally (priority 1). trace 2: errored P0 (rescued).
+            // Traces 3 (non-errored P0) and 4 (errored user drop) are not rescued.
+            let traces = vec![
+                vec![make_tracer_drop_span(1, 1.0, 0, None)],
+                vec![make_tracer_drop_span(2, 0.0, 1, None)],
+                vec![make_tracer_drop_span(3, 0.0, 0, None)],
+                vec![make_tracer_drop_span(4, -1.0, 1, None)],
+            ];
+
+            let (payload_info, stats) =
+                processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
+            assert_eq!(trace_spans(&stats).count(), 4);
+            assert!(trace_spans(&stats).all(|s| !s.metrics.contains_key("_dd.errors_sr")));
+            let payload_info = payload_info.expect("expected Some payload");
+            let backend_send_data = payload_info.builder.build();
+            let kept: Vec<(u64, f64)> = trace_spans(backend_send_data.get_payloads())
+                .map(|s| (s.trace_id, s.metrics["_sampling_priority_v1"]))
+                .collect();
+            assert_eq!(
+                kept.len(),
+                forwarded_count,
+                "unexpected forwarded count (owner={owner})"
+            );
+            assert!(
+                kept.contains(&(1, 1.0)),
+                "priority-1 trace kept (owner={owner})"
+            );
+            assert!(
+                kept.contains(&(2, 0.0)),
+                "errored P0 trace rescued with its original priority (owner={owner})"
+            );
+
+            let rescued_root = trace_spans(backend_send_data.get_payloads())
+                .find(|s| s.trace_id == 2)
+                .expect("rescued trace present");
+            assert_eq!(
+                rescued_root.metrics.get("_dd.errors_sr").copied(),
+                Some(1.0),
+                "_dd.errors_sr is exactly 1.0 for a cold sampler at low volume (owner={owner})"
+            );
+            assert!(
+                trace_spans(backend_send_data.get_payloads())
+                    .filter(|s| s.trace_id != 2)
+                    .all(|s| !s.metrics.contains_key("_dd.errors_sr"))
+            );
+            if owner == "backend" {
+                assert!(kept.contains(&(3, 0.0)));
+                assert!(kept.contains(&(4, -1.0)));
             }
+        }
+    }
+
+    /// With `error_rare_sample_tracer_drop` enabled, an errored chunk the tracer
+    /// dropped itself (priority -1, no decision maker) is rescued like an
+    /// `AutoDrop` chunk, matching the Go agent, regardless of stats ownership.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_rescues_errored_user_drop() {
+        // (owner label, lambda_extension_compute_stats, client_computed_stats)
+        let cases = [
+            ("backend", false, false),
+            ("extension", true, false),
+            ("tracer", false, true),
+            ("tracer-precedence", true, true),
+        ];
+
+        for (owner, compute_on_extension, client_computed_stats) in cases {
+            let config = create_compute_stats_config_with(compute_on_extension);
+            let (tags_provider, processor) =
+                create_test_processor(&config, default_error_sampler(), true);
+            let mut header_tags = create_test_header_tags();
+            header_tags.generic.client_computed_stats = client_computed_stats;
+
+            let span = make_tracer_drop_span(7, -1.0, 1, None);
+
+            let (payload_info, _stats) = processor.process_traces(
+                config,
+                tags_provider,
+                header_tags,
+                vec![vec![span]],
+                0,
+                None,
+            );
+            let payload_info = payload_info.expect("errored tracer drop must be rescued");
+            let backend_send_data = payload_info.builder.build();
+            let rescued = trace_spans(backend_send_data.get_payloads())
+                .find(|span| span.trace_id == 7)
+                .expect("rescued trace present");
+            assert!(
+                rescued.metrics.contains_key("_dd.errors_sr"),
+                "_dd.errors_sr stamped on rescued root (owner={owner})"
+            );
+        }
+    }
+
+    /// Span factory for tracer-drop tests: a single-span trace with an explicit
+    /// sampling priority and an optional decision maker in span meta.
+    fn make_tracer_drop_span(
+        trace_id: u64,
+        priority: f64,
+        error: i32,
+        decision_maker: Option<&str>,
+    ) -> pb::Span {
+        let mut span = pb::Span {
+            trace_id,
+            span_id: trace_id,
+            parent_id: 0,
+            error,
+            service: "svc".to_string(),
+            name: "op".to_string(),
+            resource: "res".to_string(),
+            ..Default::default()
+        };
+        span.metrics
+            .insert("_sampling_priority_v1".to_string(), priority);
+        if let Some(decision_maker) = decision_maker {
+            span.meta
+                .insert("_dd.p.dm".to_string(), decision_maker.to_string());
+        }
+        span
+    }
+
+    fn trace_spans(collection: &TracerPayloadCollection) -> impl Iterator<Item = &pb::Span> {
+        let TracerPayloadCollection::V07(payloads) = collection else {
+            panic!("expected V07");
+        };
+        payloads
+            .iter()
+            .flat_map(|payload| &payload.chunks)
+            .flat_map(|chunk| &chunk.spans)
+    }
+
+    /// Runs one trace through the processor and returns (backend kept trace ids,
+    /// stats trace ids).
+    fn run_single_trace(
+        processor: &ServerlessTraceProcessor,
+        config: &Arc<Config>,
+        tags_provider: Arc<Provider>,
+        trace: Vec<pb::Span>,
+    ) -> (Vec<u64>, Vec<u64>) {
+        let header_tags = create_test_header_tags();
+        let (payload_info, stats) = processor.process_traces(
+            config.clone(),
+            tags_provider,
+            header_tags,
+            vec![trace],
+            0,
+            None,
+        );
+
+        let kept = payload_info
+            .map(|info| {
+                let backend_send_data = info.builder.build();
+                trace_spans(backend_send_data.get_payloads())
+                    .map(|span| span.trace_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let in_stats = trace_spans(&stats).map(|span| span.trace_id).collect();
+        (kept, in_stats)
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn error_sampler_config_is_rate_limited_with_given_tps() {
+        for tps in [10.0, 2.5, 0.0, -1.0] {
+            let config = error_sampler_config(tps);
+            assert_eq!(config.mode, ErrorSamplerMode::RateLimited, "tps {tps}");
+            assert_eq!(config.target_tps, tps, "tps {tps}");
+            assert_eq!(config.extra_sample_rate, 1.0, "tps {tps}");
+        }
+    }
+
+    #[test]
+    fn new_error_sampler_builds_rate_limited() {
+        let sampler = new_error_sampler(10.0);
+        assert!(
+            matches!(
+                *sampler.lock().expect("lock"),
+                ErrorsSampler::RateLimited(_)
+            ),
+            "a positive budget must build a RateLimited sampler"
+        );
+        assert!(
+            !sampler.lock().expect("lock").is_disabled(),
+            "10 tps must not disable rescue"
+        );
+        for tps in [0.0, -1.0] {
+            assert!(
+                new_error_sampler(tps).lock().expect("lock").is_disabled(),
+                "{tps} tps must disable rescue"
+            );
+        }
+    }
+
+    /// Samples one single-span errored trace at `now`. Every call uses the same
+    /// signature; `n` only spreads the trace id.
+    fn sample_errored_trace(
+        sampler: &std::sync::Mutex<ErrorsSampler>,
+        now: i64,
+        n: u64,
+    ) -> SampleDecision {
+        let spans = [SpanView {
+            service: "svc",
+            name: "op",
+            resource: "res",
+            error: true,
+            http_status_code: None,
+            error_type: None,
+        }];
+        let trace = TraceView {
+            env: "test-env",
+            trace_id: n.wrapping_mul(2_654_435_761),
+            root_index: 0,
+            root_global_sample_rate: 1.0,
+            spans: &spans,
+        };
+        sampler.lock().expect("lock").sample(now, &trace)
+    }
+
+    /// A backward clock step, a gap longer than the 30s window, and the epoch
+    /// fallback value must all be survivable; after the gap a cold signature
+    /// falls back to rate 1.0.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn error_sampler_survives_clock_jumps() {
+        let sampler = default_error_sampler();
+        sample_errored_trace(&sampler, 1_700_000_000, 1);
+        // Backward step.
+        sample_errored_trace(&sampler, 1_699_999_000, 2);
+        assert_eq!(
+            sample_errored_trace(&sampler, 1_700_100_000, 3),
+            SampleDecision::Keep { errors_sr: 1.0 },
+            "after a long gap a cold signature falls back to rate 1.0"
+        );
+        // The `UNIX_EPOCH.elapsed()` fallback value.
+        sample_errored_trace(&sampler, 0, 4);
+    }
+
+    /// A long freeze/thaw gap clears stale counters, but a throttled
+    /// signature's stored rate recovers by at most 20% per evaluation, so
+    /// rescue keeps working after the gap at a rate still below 1.0.
+    #[test]
+    fn error_sampler_stays_throttled_after_long_gap() {
+        let sampler = new_error_sampler(1.0);
+        let t0 = 1_700_000_000_i64;
+        let mut n = 0_u64;
+        for bucket in 0..4_i64 {
+            for _ in 0..200 {
+                n += 1;
+                sample_errored_trace(&sampler, t0 + 5 * bucket, n);
+            }
+        }
+
+        // All post-gap calls share one bucket, so the rate stays fixed. Ids are
+        // deterministic, so this bounded scan is stable.
+        let after_gap = t0 + 15 + 3600;
+        let errors_sr = (n + 1..=n + 400)
+            .find_map(|id| match sample_errored_trace(&sampler, after_gap, id) {
+                SampleDecision::Keep { errors_sr } => Some(errors_sr),
+                SampleDecision::Drop => None,
+            })
+            .expect("a throttled signature must still rescue some traces after a long gap");
+        assert!(
+            errors_sr < 1.0,
+            "a previously throttled signature must stay below 1.0, got {errors_sr}"
+        );
+        // Stored rate 1/40 before the gap, capped at a 20% increase.
+        assert!(
+            (errors_sr - 0.025 * 1.2).abs() < 1e-9,
+            "expected the capped recovery rate 0.03, got {errors_sr}"
+        );
+    }
+
+    /// Runs one batch of 50 errored P0 traces with the same signature (distinct
+    /// trace ids derived from `call`) through `processor`, returning how many
+    /// spans were rescued. A batch whose chunks are all dropped returns 0.
+    fn run_errored_p0_batch(
+        processor: &ServerlessTraceProcessor,
+        config: &Arc<Config>,
+        tags_provider: &Arc<Provider>,
+        call: usize,
+    ) -> usize {
+        let traces: Vec<Vec<pb::Span>> = (0..50)
+            .map(|i| {
+                let trace_id = ((call * 50 + i + 1) as u64).wrapping_mul(2_654_435_761);
+                vec![make_tracer_drop_span(trace_id, 0.0, 1, None)]
+            })
+            .collect();
+
+        processor
+            .process_traces(
+                config.clone(),
+                tags_provider.clone(),
+                create_test_header_tags(),
+                traces,
+                0,
+                None,
+            )
+            .0
+            .map_or(0, |info| {
+                trace_spans(info.builder.build().get_payloads()).count()
+            })
+    }
+
+    /// The rescue budget lives on the shared sampler, so it spans invocations:
+    /// ten batches through one processor rescue far fewer traces than ten
+    /// batches each with a fresh sampler.
+    #[test]
+    fn error_sampler_budget_is_shared_across_invocations() {
+        let config = create_compute_stats_config();
+
+        let (tags_provider, processor) =
+            create_test_processor(&config, new_error_sampler(1.0), false);
+        let shared: usize = (0..10)
+            .map(|call| run_errored_p0_batch(&processor, &config, &tags_provider, call))
+            .sum();
+
+        let control: usize = (0..10)
+            .map(|call| {
+                let (tags_provider, processor) =
+                    create_test_processor(&config, new_error_sampler(1.0), false);
+                run_errored_p0_batch(&processor, &config, &tags_provider, call)
+            })
+            .sum();
+
+        assert!(shared > 0, "the shared run must rescue some traces");
+        assert!(
+            shared * 2 < control,
+            "one shared budget must rescue far fewer traces than a fresh sampler per batch: shared {shared}, control {control}"
+        );
+    }
+
+    /// A manual tracer drop (priority -1 with decision maker "-4" in the root
+    /// span meta) is never rescued, even with the feature enabled, matching the
+    /// Go agent's `isManualUserDrop`.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_excludes_manual_drop() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), true);
+
+        let trace = vec![make_tracer_drop_span(7, -1.0, 1, Some("-4"))];
+        let (kept, in_stats) = run_single_trace(&processor, &config, tags_provider, trace);
+
+        assert!(!kept.contains(&7), "manual tracer drop must not be rescued");
+        assert!(
+            in_stats.contains(&7),
+            "dropped manual tracer drop must remain in stats"
+        );
+    }
+
+    /// The decision maker is promoted from the first span carrying it, which
+    /// need not be the root: a manual decision maker on a child span still
+    /// marks the chunk as a manual drop.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_manual_drop_on_child_span() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), true);
+
+        // Root is fine and carries no decision maker; the errored child does.
+        let mut root = make_tracer_drop_span(7, -1.0, 0, None);
+        root.span_id = 1;
+        let mut child = make_tracer_drop_span(7, -1.0, 1, Some("-4"));
+        child.span_id = 2;
+        child.parent_id = 1;
+        let (kept, _) = run_single_trace(&processor, &config, tags_provider, vec![root, child]);
+
+        assert!(
+            !kept.contains(&7),
+            "manual decision maker on a child span must still exclude the trace"
+        );
+    }
+
+    /// A decision maker other than "-4" is not a manual drop: the trace stays
+    /// rescue-eligible.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_nonmanual_decision_maker_rescued() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), true);
+
+        let trace = vec![make_tracer_drop_span(7, -1.0, 1, Some("-3"))];
+        let (kept, _) = run_single_trace(&processor, &config, tags_provider, trace);
+
+        assert!(
+            kept.contains(&7),
+            "nonmanual decision maker must not exclude the trace"
+        );
+    }
+
+    /// Negative priorities other than -1 are rescue-eligible even with a manual
+    /// decision maker, matching the Go agent which only special-cases -1.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_other_negative_priority_rescued() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), true);
+
+        let trace = vec![make_tracer_drop_span(7, -2.0, 1, Some("-4"))];
+        let (kept, _) = run_single_trace(&processor, &config, tags_provider, trace);
+
+        assert!(
+            kept.contains(&7),
+            "priority -2 must stay rescue-eligible even with a manual decision maker"
+        );
+    }
+
+    /// When several spans carry a decision maker, the first span in input order
+    /// wins, mirroring the Go agent's promotion loop.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_first_span_decision_maker_wins() {
+        let config = create_compute_stats_config();
+
+        for (first_dm, second_dm, rescued) in [("-3", "-4", true), ("-4", "-3", false)] {
+            let (tags_provider, processor) =
+                create_test_processor(&config, default_error_sampler(), true);
+            let mut root = make_tracer_drop_span(7, -1.0, 1, Some(first_dm));
+            root.span_id = 1;
+            let mut child = make_tracer_drop_span(7, -1.0, 0, Some(second_dm));
+            child.span_id = 2;
+            let (kept, _) = run_single_trace(&processor, &config, tags_provider, vec![root, child]);
+
+            assert_eq!(
+                kept.contains(&7),
+                rescued,
+                "first span's decision maker {first_dm} must win over {second_dm}"
+            );
+        }
+    }
+
+    /// Without an error anywhere in the chunk, an eligible tracer drop is still
+    /// dropped: the feature only widens eligibility, it does not keep traces.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_nonerrored_still_dropped() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), true);
+
+        let trace = vec![make_tracer_drop_span(7, -1.0, 0, None)];
+        let (kept, in_stats) = run_single_trace(&processor, &config, tags_provider, trace);
+
+        assert!(
+            !kept.contains(&7),
+            "nonerrored tracer drop must stay dropped"
+        );
+        assert!(in_stats.contains(&7), "dropped trace must remain in stats");
+    }
+
+    /// The feature flag only widens eligibility: with the sampler disabled the
+    /// errored tracer drop is still dropped.
+    #[test]
+    fn test_error_rare_sample_tracer_drop_requires_sampler_enabled() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, new_error_sampler(0.0), true);
+
+        let trace = vec![make_tracer_drop_span(7, -1.0, 1, None)];
+        let (kept, _) = run_single_trace(&processor, &config, tags_provider, trace);
+
+        assert!(
+            !kept.contains(&7),
+            "sampler disabled must keep the tracer drop dropped"
+        );
+    }
+
+    /// An error on a child span (root not errored) still makes the chunk a rescue
+    /// candidate, matching the Go agent's `traceContainsError`.
+    #[test]
+    fn test_error_sampler_rescues_chunk_with_errored_child_span() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), false);
+        let header_tags = create_test_header_tags();
+
+        let make_span = |span_id: u64, parent_id: u64, error: i32| -> pb::Span {
+            let mut metrics = HashMap::new();
+            metrics.insert("_sampling_priority_v1".to_string(), 0.0);
             pb::Span {
-                trace_id,
-                span_id: trace_id,
-                parent_id: 0,
+                trace_id: 1,
+                span_id,
+                parent_id,
+                error,
                 metrics,
                 service: "svc".to_string(),
                 name: "op".to_string(),
@@ -1232,42 +2094,152 @@ mod tests {
             }
         };
 
-        // Three traces: kept (priority 1), dropped (priority 0), dropped (priority -1)
-        let traces = vec![
-            vec![make_span(1, Some(1.0))],
-            vec![make_span(2, Some(0.0))],
-            vec![make_span(3, Some(-1.0))],
-        ];
+        // P0 trace whose root is fine but whose child failed (e.g. a caught
+        // downstream call): still an error trace, so it must be rescued.
+        let traces = vec![vec![make_span(1, 0, 0), make_span(2, 1, 1)]];
 
-        let (payload_info, stats_collection) =
+        let (payload_info, _stats) =
             processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
-        let payload_info = payload_info.expect("expected Some payload");
-
-        // Stats collection must include all three traces
-        let TracerPayloadCollection::V07(ref stats_payloads) = stats_collection else {
-            panic!("expected V07");
-        };
-        let stats_span_count: usize = stats_payloads
-            .iter()
-            .flat_map(|tp| tp.chunks.iter())
-            .map(|c| c.spans.len())
-            .sum();
-        assert_eq!(stats_span_count, 3, "stats must include all traces");
-
-        // Backend payload must only contain the kept trace (priority 1)
+        let payload_info = payload_info.expect("errored-child P0 trace rescued");
         let backend_send_data = payload_info.builder.build();
         let TracerPayloadCollection::V07(backend_payloads) = backend_send_data.get_payloads()
         else {
             panic!("expected V07");
         };
-        let backend_span_count: usize = backend_payloads
+
+        let root = backend_payloads
             .iter()
             .flat_map(|tp| tp.chunks.iter())
-            .map(|c| c.spans.len())
-            .sum();
+            .flat_map(|c| c.spans.iter())
+            .find(|s| s.span_id == 1)
+            .expect("rescued trace present");
+        assert!(
+            root.metrics.contains_key("_dd.errors_sr"),
+            "_dd.errors_sr stamped on rescued root"
+        );
+    }
+
+    /// With error trace rescue disabled (`DD_APM_ERROR_TPS <= 0`), errored P0
+    /// chunks are dropped: no rescue, no `_dd.errors_sr`.
+    #[test]
+    fn test_disabled_error_sampler_drops_errored_p0_chunks() {
+        for tps in [0.0, -1.0] {
+            let config = create_compute_stats_config();
+            let (tags_provider, processor) =
+                create_test_processor(&config, new_error_sampler(tps), false);
+            let header_tags = create_test_header_tags();
+
+            let traces = vec![vec![make_tracer_drop_span(1, 0.0, 1, None)]];
+
+            let (payload_info, _stats) =
+                processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
+            assert!(
+                payload_info.is_none(),
+                "errored P0 trace must stay dropped when rescue is disabled (tps {tps})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_backend_stats_forwards_unrescued_chunks() {
+        for feature_enabled in [false, true] {
+            for tps in [0.0, -1.0] {
+                let config = create_compute_stats_config_with(false);
+                let (tags_provider, processor) =
+                    create_test_processor(&config, new_error_sampler(tps), feature_enabled);
+                let traces = vec![
+                    vec![make_tracer_drop_span(1, 0.0, 1, None)],
+                    vec![make_tracer_drop_span(2, -1.0, 1, Some("-4"))],
+                    vec![make_tracer_drop_span(3, 0.0, 0, None)],
+                ];
+                let (payload_info, stats) = processor.process_traces(
+                    config,
+                    tags_provider,
+                    create_test_header_tags(),
+                    traces,
+                    0,
+                    None,
+                );
+                let payload = payload_info
+                    .expect("backend path must forward rejected chunks")
+                    .builder
+                    .build();
+                assert_eq!(trace_spans(payload.get_payloads()).count(), 3);
+                assert!(
+                    trace_spans(payload.get_payloads())
+                        .all(|s| !s.metrics.contains_key("_dd.errors_sr"))
+                );
+                assert_eq!(trace_spans(&stats).count(), 3);
+            }
+        }
+    }
+
+    /// With the error sampler disabled, an errored P0 chunk dropped from the
+    /// backend payload must still appear in the stats collection, so its stats
+    /// are counted.
+    #[test]
+    fn test_disabled_error_sampler_keeps_dropped_errored_p0_chunk_in_stats() {
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, new_error_sampler(0.0), false);
+        let header_tags = create_test_header_tags();
+
+        let make_span = |trace_id: u64, priority: f64, error: i32| -> pb::Span {
+            let mut metrics = HashMap::new();
+            metrics.insert("_sampling_priority_v1".to_string(), priority);
+            pb::Span {
+                trace_id,
+                span_id: trace_id,
+                parent_id: 0,
+                error,
+                metrics,
+                service: "svc".to_string(),
+                name: "op".to_string(),
+                resource: "res".to_string(),
+                ..Default::default()
+            }
+        };
+
+        // trace 1: kept normally (priority 1). trace 2: errored P0, dropped
+        // because the error sampler is disabled.
+        let traces = vec![vec![make_span(1, 1.0, 0)], vec![make_span(2, 0.0, 1)]];
+
+        let (payload_info, stats_collection) =
+            processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
+        let payload_info = payload_info.expect("kept trace must produce a backend payload");
+
+        // Stats collection must include both traces, including the dropped errored P0.
+        let TracerPayloadCollection::V07(ref stats_payloads) = stats_collection else {
+            panic!("expected V07");
+        };
+        let stats_trace_ids: Vec<u64> = stats_payloads
+            .iter()
+            .flat_map(|tp| tp.chunks.iter())
+            .flat_map(|c| c.spans.iter())
+            .map(|s| s.trace_id)
+            .collect();
+        assert_eq!(stats_trace_ids.len(), 2, "stats must include all traces");
+        assert!(
+            stats_trace_ids.contains(&2),
+            "dropped errored P0 trace must still be counted in stats"
+        );
+
+        // Backend payload must only contain the kept trace.
+        let backend_send_data = payload_info.builder.build();
+        let TracerPayloadCollection::V07(backend_payloads) = backend_send_data.get_payloads()
+        else {
+            panic!("expected V07");
+        };
+        let backend_trace_ids: Vec<u64> = backend_payloads
+            .iter()
+            .flat_map(|tp| tp.chunks.iter())
+            .flat_map(|c| c.spans.iter())
+            .map(|s| s.trace_id)
+            .collect();
         assert_eq!(
-            backend_span_count, 1,
-            "backend must only include kept traces"
+            backend_trace_ids,
+            vec![1],
+            "backend payload must exclude the dropped errored P0 trace"
         );
     }
 
@@ -1275,41 +2247,10 @@ mod tests {
     /// traces are sampled out and `lambda_extension_compute_stats` is true.
     #[test]
     fn test_process_traces_returns_none_when_all_sampled_out() {
-        use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
-
-        let config = Arc::new(Config {
-            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
-            ext: crate::config::LambdaConfig {
-                lambda_extension_compute_stats: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        });
-        let tags_provider = Arc::new(Provider::new(
-            config.clone(),
-            "lambda".to_string(),
-            &std::collections::HashMap::from([(
-                "function_arn".to_string(),
-                "test-arn".to_string(),
-            )]),
-        ));
-        let processor = ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
-        };
-        let header_tags = tracer_header_tags::TracerHeaderTags {
-            lang: "rust",
-            lang_version: "1.0",
-            lang_interpreter: "",
-            lang_vendor: "",
-            tracer_version: "1.0",
-            container_id: "",
-            client_computed_top_level: false,
-            client_computed_stats: false,
-            dropped_p0_traces: 0,
-            dropped_p0_spans: 0,
-        };
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), false);
+        let header_tags = create_test_header_tags();
 
         let make_dropped_span = |trace_id: u64| -> pb::Span {
             let mut metrics = HashMap::new();
@@ -1355,42 +2296,12 @@ mod tests {
     /// protobuf-encoded size of the filtered payload, not the original request body.
     #[test]
     fn test_process_traces_body_size_reflects_filtered_payload() {
-        use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
         use prost::Message as _;
 
-        let config = Arc::new(Config {
-            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
-            ext: crate::config::LambdaConfig {
-                lambda_extension_compute_stats: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        });
-        let tags_provider = Arc::new(Provider::new(
-            config.clone(),
-            "lambda".to_string(),
-            &std::collections::HashMap::from([(
-                "function_arn".to_string(),
-                "test-arn".to_string(),
-            )]),
-        ));
-        let processor = ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
-        };
-        let header_tags = tracer_header_tags::TracerHeaderTags {
-            lang: "rust",
-            lang_version: "1.0",
-            lang_interpreter: "",
-            lang_vendor: "",
-            tracer_version: "1.0",
-            container_id: "",
-            client_computed_top_level: false,
-            client_computed_stats: false,
-            dropped_p0_traces: 0,
-            dropped_p0_spans: 0,
-        };
+        let config = create_compute_stats_config();
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), false);
+        let header_tags = create_test_header_tags();
 
         let make_span = |trace_id: u64, priority: f64| -> pb::Span {
             let mut metrics = HashMap::new();
@@ -1468,37 +2379,13 @@ mod tests {
     /// reach the backend and get a 413. This is the default config (no local stats).
     #[test]
     fn test_process_traces_body_size_reflects_enriched_payload() {
-        use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
-
         let config = Arc::new(Config {
             apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
             ..Config::default()
         });
-        let tags_provider = Arc::new(Provider::new(
-            config.clone(),
-            "lambda".to_string(),
-            &std::collections::HashMap::from([(
-                "function_arn".to_string(),
-                "test-arn".to_string(),
-            )]),
-        ));
-        let processor = ServerlessTraceProcessor {
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
-        };
-        let header_tags = tracer_header_tags::TracerHeaderTags {
-            lang: "rust",
-            lang_version: "1.0",
-            lang_interpreter: "",
-            lang_vendor: "",
-            tracer_version: "1.0",
-            container_id: "",
-            client_computed_top_level: false,
-            client_computed_stats: false,
-            dropped_p0_traces: 0,
-            dropped_p0_spans: 0,
-        };
+        let (tags_provider, processor) =
+            create_test_processor(&config, default_error_sampler(), false);
+        let header_tags = create_test_header_tags();
 
         let span = pb::Span {
             trace_id: 1,
@@ -1572,15 +2459,174 @@ mod tests {
         client_computed_stats: bool,
     ) -> ChunkProcessor {
         let tags_provider = create_tags_provider(config.clone());
+        let stats_computed_by = StatsComputedBy::resolve(
+            config.ext.lambda_extension_compute_stats,
+            client_computed_stats,
+        );
         ChunkProcessor {
             config,
-            obfuscation_config: Arc::new(
-                ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-            ),
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
             tags_provider,
             span_pointers: None,
-            client_computed_stats,
+            stats_computed_by,
         }
+    }
+
+    /// Builds a trace chunk for decision-maker promotion tests.
+    fn dm_chunk(spans: Vec<pb::Span>, chunk_tags: HashMap<String, String>) -> pb::TraceChunk {
+        pb::TraceChunk {
+            priority: -1,
+            origin: "lambda".to_string(),
+            spans,
+            tags: chunk_tags,
+            dropped_trace: false,
+        }
+    }
+
+    fn dm_span(span_id: u64, decision_maker: Option<&str>) -> pb::Span {
+        let mut span = pb::Span {
+            trace_id: 7,
+            span_id,
+            parent_id: 0,
+            service: "svc".to_string(),
+            name: "op".to_string(),
+            resource: "res".to_string(),
+            ..Default::default()
+        };
+        if let Some(decision_maker) = decision_maker {
+            span.meta
+                .insert(DECISION_MAKER_TAG.to_string(), decision_maker.to_string());
+        }
+        span
+    }
+
+    /// The decision maker is promoted from span meta into chunk tags, and the
+    /// source span meta is left intact.
+    #[test]
+    fn test_decision_maker_promoted_to_chunk_tags() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let mut chunk = dm_chunk(vec![dm_span(1, Some("-4"))], HashMap::new());
+
+        processor.process(&mut chunk, 0);
+
+        assert_eq!(
+            chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+            Some("-4"),
+            "decision maker must be promoted into chunk tags"
+        );
+        assert_eq!(
+            chunk.spans[0]
+                .meta
+                .get(DECISION_MAKER_TAG)
+                .map(String::as_str),
+            Some("-4"),
+            "source span meta must be left intact"
+        );
+    }
+
+    /// An existing chunk tag takes precedence over span meta and is never
+    /// overwritten.
+    #[test]
+    fn test_existing_chunk_decision_maker_tag_takes_precedence() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let mut chunk = dm_chunk(
+            vec![dm_span(1, Some("-4"))],
+            HashMap::from([(DECISION_MAKER_TAG.to_string(), "-3".to_string())]),
+        );
+
+        processor.process(&mut chunk, 0);
+
+        assert_eq!(
+            chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+            Some("-3"),
+            "existing chunk tag must win over span meta"
+        );
+        assert_eq!(
+            chunk.spans[0]
+                .meta
+                .get(DECISION_MAKER_TAG)
+                .map(String::as_str),
+            Some("-4"),
+            "source span meta must be left intact"
+        );
+    }
+
+    /// The first span in input order carrying the key wins, even when it is a
+    /// child span and the root carries a different decision maker.
+    #[test]
+    fn test_decision_maker_first_span_in_input_order_wins() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let mut child = dm_span(1, Some("-4"));
+        child.parent_id = 2;
+        let root = dm_span(2, Some("-3"));
+        let mut chunk = dm_chunk(vec![child, root], HashMap::new());
+
+        processor.process(&mut chunk, 1);
+
+        assert_eq!(
+            chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+            Some("-4"),
+            "first span in input order must win over the root"
+        );
+    }
+
+    /// A decision maker on a child span is promoted when the root carries none.
+    #[test]
+    fn test_decision_maker_promoted_from_child_span() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let root = dm_span(1, None);
+        let mut child = dm_span(2, Some("-4"));
+        child.parent_id = 1;
+        let mut chunk = dm_chunk(vec![root, child], HashMap::new());
+
+        processor.process(&mut chunk, 0);
+
+        assert_eq!(
+            chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+            Some("-4"),
+            "child-span decision maker must be promoted"
+        );
+    }
+
+    /// No chunk tag is invented when no span carries a decision maker.
+    #[test]
+    fn test_no_decision_maker_leaves_chunk_tags_untouched() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let mut chunk = dm_chunk(vec![dm_span(1, None)], HashMap::new());
+
+        processor.process(&mut chunk, 0);
+
+        assert!(
+            !chunk.tags.contains_key(DECISION_MAKER_TAG),
+            "no decision maker tag must be invented"
+        );
+    }
+
+    /// Promotion happens before filtering: the chunk tag survives even when the
+    /// span that carried the decision maker is removed by runtime-span
+    /// filtering.
+    #[test]
+    fn test_decision_maker_promoted_before_span_filtering() {
+        let mut processor = create_chunk_processor(Arc::new(Config::default()));
+        let mut filtered_child = dm_span(2, Some("-4"));
+        filtered_child.meta.insert(
+            "http.url".to_string(),
+            "http://127.0.0.1:9001/2018-06-01/runtime/invocation/next".to_string(),
+        );
+        let root = dm_span(1, None);
+        let mut chunk = dm_chunk(vec![root, filtered_child], HashMap::new());
+
+        processor.process(&mut chunk, 0);
+
+        assert!(
+            !chunk.spans.iter().any(|s| s.span_id == 2),
+            "the runtime span must have been filtered out"
+        );
+        assert_eq!(
+            chunk.tags.get(DECISION_MAKER_TAG).map(String::as_str),
+            Some("-4"),
+            "promoted chunk tag must survive the span filtering"
+        );
     }
 
     #[test]
@@ -1670,6 +2716,45 @@ mod tests {
                 .expect("_dd.base_service should be present"),
             "aws.lambda",
             "base_service should be 'aws.lambda' when representation is disabled"
+        );
+    }
+
+    /// `processor.rs` builds the invocation span with
+    /// `get_default_service_name(.., "aws.lambda", representation_enabled)`, so when
+    /// AWS service representation is disabled the invocation span starts out named
+    /// `aws.lambda` even though `DD_SERVICE` is set. This normalization step is what
+    /// puts it back on `DD_SERVICE`, and it is the reason the inferred-span base
+    /// service override in `span_inferrer.rs` stays consistent with the invocation
+    /// span in that configuration rather than diverging from it.
+    #[test]
+    fn test_invocation_span_normalized_to_dd_service_when_representation_disabled() {
+        let config = Arc::new(Config {
+            service: Some("My-Payments-API".to_string()),
+            trace_aws_service_representation_enabled: false,
+            ..Config::default()
+        });
+        let mut processor = create_chunk_processor(config);
+
+        let invocation_span = pb::Span {
+            name: "aws.lambda".to_string(),
+            service: "aws.lambda".to_string(),
+            resource: "my-function".to_string(),
+            ..create_inferred_span()
+        };
+        let mut chunk = pb::TraceChunk {
+            priority: 1,
+            origin: "lambda".to_string(),
+            spans: vec![invocation_span],
+            tags: HashMap::new(),
+            dropped_trace: false,
+        };
+
+        processor.process(&mut chunk, 0);
+
+        assert_eq!(
+            chunk.spans[0].service, "my-payments-api",
+            "invocation span should be normalized to the lowercased DD_SERVICE, \
+             matching what apply_base_service_override puts on inferred spans"
         );
     }
 
@@ -1854,9 +2939,9 @@ mod tests {
             let sender = SendingTraceProcessor {
                 appsec: None,
                 processor: Arc::new(ServerlessTraceProcessor {
-                    obfuscation_config: Arc::new(
-                        ObfuscationConfig::new().expect("Failed to create ObfuscationConfig"),
-                    ),
+                    obfuscation_config: Arc::new(ObfuscationConfig::default()),
+                    error_sampler: default_error_sampler(),
+                    error_rare_sample_tracer_drop: false,
                 }),
                 trace_tx,
                 stats_generator: Arc::new(StatsGenerator::new(concentrator_handle.clone())),
@@ -1872,10 +2957,10 @@ mod tests {
                 lang_vendor: "vendor",
                 tracer_version: "4.0.0",
                 container_id: "33",
-                client_computed_top_level: false,
-                client_computed_stats,
-                dropped_p0_traces: 0,
-                dropped_p0_spans: 0,
+                generic: tracer_header_tags::TracerGenericTags {
+                    client_computed_stats,
+                    ..Default::default()
+                },
             };
 
             sender
