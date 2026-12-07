@@ -46,7 +46,10 @@ def fetch_baseline(suffix, ref, dest):
         f"{api}/projects/{project}/jobs/artifacts/{urllib.parse.quote(ref, safe='')}"
         f"/raw/.binaries/bottlecap-{suffix}?job={urllib.parse.quote(job)}"
     )
-    req = urllib.request.Request(url, headers={"JOB-TOKEN": token})
+    # Not copied to a redirect target: GitLab can redirect the artifact to object storage, a
+    # signed URL that needs no token.
+    req = urllib.request.Request(url)
+    req.add_unredirected_header("JOB-TOKEN", token)
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as out:
             shutil.copyfileobj(resp, out)
