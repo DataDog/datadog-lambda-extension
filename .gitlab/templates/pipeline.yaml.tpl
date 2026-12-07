@@ -105,7 +105,7 @@ bottlecap ({{ $flavor.name }}):
 #   latest main: $CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/main/raw/.binaries/bottlecap-{{ $flavor.suffix }}-unstripped?job=bottlecap+symbols+({{ $flavor.name }})
 bottlecap symbols ({{ $flavor.name }}):
   stage: compile
-  image: registry.ddbuild.io/images/docker:20.10
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
   tags: ["arch:{{ $flavor.arch }}"]
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -121,6 +121,8 @@ bottlecap symbols ({{ $flavor.name }}):
     max: 2
     when:
       - stuck_or_timeout_failure
+      # GitLab gives a job that exceeds `timeout` this reason, not the one above.
+      - job_execution_timeout
       - runner_system_failure
   artifacts:
     name: bottlecap-{{ $flavor.suffix }}-${CI_COMMIT_SHORT_SHA}
