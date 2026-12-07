@@ -21,7 +21,7 @@ PT_LOAD, PT_INTERP = 1, 3
 DT = {1: "NEEDED", 2: "PLTRELSZ", 5: "STRTAB", 7: "RELA", 8: "RELASZ", 9: "RELAENT", 23: "JMPREL",
       24: "BIND_NOW", 30: "FLAGS", 35: "RELRSZ", 36: "RELR", 0x6FFFFFF9: "RELACOUNT", 0x6FFFFFFB: "FLAGS_1"}
 DF = {0x1: "ORIGIN", 0x2: "SYMBOLIC", 0x4: "TEXTREL", 0x8: "BIND_NOW", 0x10: "STATIC_TLS"}
-DF_1 = {0x1: "NOW", 0x8: "NODELETE", 0x80: "NODEFLIB", 0x08000000: "PIE"}
+DF_1 = {0x1: "NOW", 0x8: "NODELETE", 0x80: "ORIGIN", 0x800: "NODEFLIB", 0x08000000: "PIE"}
 MACHINE = {0xB7: "aarch64", 0x3E: "x86_64"}
 R_RELATIVE = {0xB7: 1027, 0x3E: 8}
 ETYPE = {2: "EXEC", 3: "DYN"}
@@ -35,7 +35,9 @@ C_HINTS = [
 ]
 # Legacy Rust symbols end in a 17h<16 hex>E hash segment, optionally followed by a .llvm.N style suffix; C++ ones do not.
 LEGACY_RUST = re.compile(r"17h[0-9a-f]{16}E(?:\.|$)")
-V0_CRATE = re.compile(r"^_R(?:[A-Za-z]|s[0-9A-Za-z]*_)*?C(?:s[0-9A-Za-z]*_)?(\d+)(.*)$")
+# `s` only starts a disambiguator (`s<base62>_`) in v0 mangling, so the one-letter branch
+# leaves it out: two branches that both match `s` backtrack exponentially (CodeQL).
+V0_CRATE = re.compile(r"^_R(?:[A-Za-rt-z]|s[0-9A-Za-z]*_)*?C(?:s[0-9A-Za-z]*_)?(\d+)(.*)$")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
