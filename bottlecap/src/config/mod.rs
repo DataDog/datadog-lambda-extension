@@ -28,7 +28,21 @@ pub type Config = datadog_agent_config::Config<LambdaConfig>;
 #[inline]
 #[must_use]
 pub fn get_config(config_directory: &Path) -> Config {
-    get_config_with_extension::<LambdaConfig>(config_directory)
+    use figment::{Figment, providers::Env};
+
+    let mut config = get_config_with_extension::<LambdaConfig>(config_directory);
+    // The shared loader uses one source type for YAML and env vars. Parse this
+    // env override separately because its name differs from the nested YAML key.
+    let error_sampler_env = Figment::new()
+        .merge(Env::prefixed("DATADOG_").only(&["apm_error_tps"]))
+        .merge(Env::prefixed("DD_").only(&["apm_error_tps"]))
+        .extract::<ErrorSamplerEnvSource>()
+        .unwrap_or_default();
+    if let Some(tps) = error_sampler_env.apm_error_tps {
+        config.ext.apm_error_tps = Some(tps);
+    }
+    config.ext.apply_experimental_features_gate();
+    config
 }
 // ---------------------------------------------------------------------------
 // LambdaConfig — bottlecap's `ConfigExtension` for the shared
@@ -49,6 +63,12 @@ use datadog_agent_config::{
     flush_strategy::FlushStrategy as UpstreamFlushStrategy,
 };
 
+/// Default error trace rescue budget in errored traces per second.
+///
+/// Matches the shared sampler's default (`ErrorSamplerConfig::default().target_tps`)
+/// and the Go agent's `ErrorTPS`.
+pub const DEFAULT_APM_ERROR_TPS: f64 = 10.0;
+
 /// Lambda-specific configuration that lives alongside the shared
 /// `datadog_agent_config::Config` core fields under `config.ext` once the
 /// migration onto upstream lands.
@@ -66,6 +86,26 @@ pub struct LambdaConfig {
     pub capture_lambda_payload: bool,
     pub capture_lambda_payload_max_depth: u32,
     pub lambda_extension_compute_stats: bool,
+
+    /// Deprecated raw value of `DD_SERVERLESS_ERROR_SAMPLER_ENABLED`, kept so
+    /// the legacy on/off switch still resolves. Read only through
+    /// [`LambdaConfig::error_sampler_target_tps`] and
+    /// [`LambdaConfig::legacy_error_sampler_warning`]; set `DD_APM_ERROR_TPS`
+    /// instead.
+    pub serverless_error_sampler_enabled: Option<bool>,
+
+    /// `DD_APM_ERROR_TPS` / `apm_config.errors_per_second`: approximate error
+    /// trace rescue budget per execution environment, in traces per second,
+    /// shared across trace signatures.
+    /// `None` uses [`DEFAULT_APM_ERROR_TPS`]; `<= 0` disables rescue. Rescue
+    /// runs independently of where stats are computed; rescued traces carry
+    /// `_dd.errors_sr` for backend retention.
+    ///
+    /// Uses 5s buckets over a 30s window, with no hard ceiling. Freeze/thaw
+    /// expires counters but preserves throttled rates, which recover by at most
+    /// 20% per recomputation. The lowest stored rate also caps new signatures.
+    pub apm_error_tps: Option<f64>,
+
     pub span_dedup_timeout: Option<Duration>,
     pub api_key_secret_reload_interval: Option<Duration>,
     pub serverless_appsec_enabled: bool,
@@ -75,11 +115,57 @@ pub struct LambdaConfig {
     pub api_security_sample_delay: Duration,
     pub custom_metrics_exclude_tags: Vec<String>,
 
+    /// When true, inferred (synthetic) event-source spans report the function's
+    /// base service (`DD_SERVICE`) instead of the AWS resource/instance
+    /// representation. An explicit `DD_SERVICE_MAPPING` entry still wins.
+    /// Defaults to `false`.
+    pub trace_remove_integration_service_names_enabled: bool,
+
     /// Maximum number of request IDs whose logs are held in `held_logs` waiting for durable
     /// execution context. Set to 0 to disable log holding; logs will be flushed immediately
-    /// without durable execution context enrichment. Defaults to 0 until the tracer-side
-    /// durable execution support is released; set to 50 to re-enable enrichment.
+    /// without durable execution context enrichment. Holding begins at cold start, before the
+    /// extension knows whether the function is durable, and stops for non-durable functions
+    /// once `PlatformInitStart` resolves that.
     pub lambda_durable_function_log_buffer_size: usize,
+
+    // Data Streams Monitoring
+    /// Enable extension-side DSM consume checkpoints. Gated by the same
+    /// `DD_DATA_STREAMS_ENABLED` flag the tracer libraries use; the extension
+    /// and tracer never emit checkpoints for the same runtime, so sharing the
+    /// flag cannot double-count.
+    /// Java/.NET/Go - Datadog Lambda supports calls to '/start-invocation', no tracer support for parsing Lambda payloads
+    /// Python - Wrapper script in datadog-lambda-python extracts context and DSM, but does not call `/start-invocation`
+    /// JS - Wrapper script in datadog-lambda-js extracts context and DSM, but does not call `/start-invocation`
+    pub dsm_consume_enabled: bool,
+    /// Fallback DSM `exchange` (event bus name) used for `EventBridge` consume
+    /// checkpoints when it cannot be derived from the event payload
+    /// (`DD_DSM_EXCHANGE_NAME`).
+    pub dsm_exchange_name: Option<String>,
+    /// Consumer group used for `MSK`/Kafka DSM consume checkpoints, which is not
+    /// present in the Lambda event payload (`DD_DSM_KAFKA_GROUP`).
+    pub dsm_kafka_group: Option<String>,
+
+    /// `DD_METRICS_OTEL_ENABLED`: the tracer libraries' flag for sending `OpenTelemetry`
+    /// metrics to `localhost:4318`. When set, the extension also accepts
+    /// `/v1/metrics` and forwards it to Datadog's OTLP intake, as
+    /// `DD_OTLP_CONFIG_METRICS_ENABLED` does.
+    pub metrics_otel_enabled: bool,
+    /// `DD_OTLP_CONFIG_METRICS_DD_URL`: the URL OTLP metrics are forwarded to in place of
+    /// `https://otlp.<DD_SITE>`, for example a proxy. `/v1/metrics` is appended.
+    pub otlp_config_metrics_dd_url: Option<String>,
+
+    /// `DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED`: gates `additional_metric_tags` and
+    /// `additional_metric_tags_cardinality_limit` below, matching the Serverless
+    /// Compatibility Layer (`datadog-trace-agent`).
+    pub trace_experimental_features_enabled: bool,
+    /// `DD_TRACE_STATS_ADDITIONAL_TAGS`: comma-separated span `meta` keys included as
+    /// additional dimensions on trace stats aggregation (`ClientGroupedStats.additional_metric_tags`).
+    /// Only honored when `trace_experimental_features_enabled` is true.
+    pub additional_metric_tags: Vec<String>,
+    /// `DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT`: per-bucket cap on distinct
+    /// `additional_metric_tags` value combinations; `None` uses libdatadog's default (100).
+    /// Only honored when `trace_experimental_features_enabled` is true.
+    pub additional_metric_tags_cardinality_limit: Option<usize>,
 }
 
 impl Default for LambdaConfig {
@@ -95,6 +181,8 @@ impl Default for LambdaConfig {
             capture_lambda_payload: false,
             capture_lambda_payload_max_depth: 10,
             lambda_extension_compute_stats: false,
+            serverless_error_sampler_enabled: None,
+            apm_error_tps: None,
             span_dedup_timeout: None,
             api_key_secret_reload_interval: None,
             serverless_appsec_enabled: false,
@@ -103,9 +191,52 @@ impl Default for LambdaConfig {
             api_security_enabled: true,
             api_security_sample_delay: Duration::from_secs(30),
             custom_metrics_exclude_tags: Vec::new(),
-            lambda_durable_function_log_buffer_size: 0,
+            trace_remove_integration_service_names_enabled: false,
+            lambda_durable_function_log_buffer_size: 5,
+            dsm_consume_enabled: false,
+            dsm_exchange_name: None,
+            dsm_kafka_group: None,
+            metrics_otel_enabled: false,
+            otlp_config_metrics_dd_url: None,
+            trace_experimental_features_enabled: false,
+            additional_metric_tags: Vec::new(),
+            additional_metric_tags_cardinality_limit: None,
         }
     }
+}
+
+/// Deserialize an optional `f64`, discarding non-finite values.
+///
+/// `figment` accepts non-finite floats from YAML (`.inf`, `.nan`) and from
+/// dotted exponent strings (`1.0e999`), so filter them out here.
+fn deserialize_optional_finite_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = deser_opt_lossless::<_, f64>(deserializer)?;
+    match value {
+        Some(v) if !v.is_finite() => {
+            tracing::warn!(
+                "Ignoring non-finite DD_APM_ERROR_TPS (apm_config.errors_per_second) value {v}"
+            );
+            Ok(None)
+        }
+        other => Ok(other),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+struct ErrorSamplerEnvSource {
+    #[serde(deserialize_with = "deserialize_optional_finite_f64")]
+    apm_error_tps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct LambdaApmConfigSource {
+    #[serde(deserialize_with = "deserialize_optional_finite_f64")]
+    pub errors_per_second: Option<f64>,
 }
 
 /// Intermediate deserialization type shared by env-var and YAML loading.
@@ -153,6 +284,13 @@ pub struct LambdaConfigSource {
     #[serde(deserialize_with = "deser_opt_bool")]
     pub lambda_extension_compute_stats: Option<bool>,
 
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub serverless_error_sampler_enabled: Option<bool>,
+
+    /// YAML `apm_config.errors_per_second`: error trace rescue budget.
+    #[serde(deserialize_with = "datadog_agent_config::deserialize_with_default")]
+    pub apm_config: LambdaApmConfigSource,
+
     #[serde(deserialize_with = "deser_dur_secs_ignore_zero")]
     pub span_dedup_timeout: Option<Duration>,
     #[serde(deserialize_with = "deser_dur_secs_ignore_zero")]
@@ -175,11 +313,53 @@ pub struct LambdaConfigSource {
     #[serde(deserialize_with = "deser_csv")]
     pub lambda_customer_metrics_exclude_tags: Vec<String>,
 
+    /// `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED` — when true, inferred
+    /// (synthetic) event-source spans use `DD_SERVICE` rather than the AWS
+    /// resource/instance name. Defaults to `false`.
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub trace_remove_integration_service_names_enabled: Option<bool>,
+
     /// `DD_LAMBDA_DURABLE_FUNCTION_LOG_BUFFER_SIZE` — max number of request IDs
     /// whose logs are held waiting for durable execution context. Defaults to
-    /// 0 (hold mechanism disabled).
+    /// 5; set to 0 to disable the hold mechanism.
     #[serde(deserialize_with = "deser_opt_lossless")]
     pub lambda_durable_function_log_buffer_size: Option<usize>,
+
+    /// `DD_DATA_STREAMS_ENABLED` — enable extension-side DSM consume
+    /// checkpoints. Shared with the tracer libraries; merges into the
+    /// `dsm_consume_enabled` config field.
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub data_streams_enabled: Option<bool>,
+    /// `DD_DSM_EXCHANGE_NAME` — fallback exchange name for `EventBridge` DSM checkpoints.
+    #[serde(deserialize_with = "deser_opt_str")]
+    pub dsm_exchange_name: Option<String>,
+    /// `DD_DSM_KAFKA_GROUP` — consumer group for MSK/Kafka DSM consume checkpoints.
+    #[serde(deserialize_with = "deser_opt_str")]
+    pub dsm_kafka_group: Option<String>,
+
+    /// `DD_METRICS_OTEL_ENABLED`: see `LambdaConfig::metrics_otel_enabled`.
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub metrics_otel_enabled: Option<bool>,
+    /// `DD_OTLP_CONFIG_METRICS_DD_URL`: see `LambdaConfig::otlp_config_metrics_dd_url`.
+    #[serde(deserialize_with = "deser_opt_str")]
+    pub otlp_config_metrics_dd_url: Option<String>,
+
+    /// `DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED`: see `LambdaConfig::trace_experimental_features_enabled`.
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub trace_experimental_features_enabled: Option<bool>,
+    /// `DD_TRACE_STATS_ADDITIONAL_TAGS`: see `LambdaConfig::additional_metric_tags`.
+    /// Gated after all config sources merge by `apply_experimental_features_gate`. Field is
+    /// named `trace_stats_additional_tags` (rather than `additional_metric_tags`) so it maps
+    /// to the `DD_TRACE_STATS_ADDITIONAL_TAGS` env var via the field-name-to-env-var convention.
+    #[serde(deserialize_with = "deser_csv")]
+    pub trace_stats_additional_tags: Vec<String>,
+    /// `DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT`: see
+    /// `LambdaConfig::additional_metric_tags_cardinality_limit`. Gated after all config sources
+    /// merge by `apply_experimental_features_gate`. See
+    /// `trace_stats_additional_tags` above for why the field name differs from the
+    /// `LambdaConfig` field it merges into.
+    #[serde(deserialize_with = "deser_opt_lossless")]
+    pub trace_stats_additional_tags_cardinality_limit: Option<usize>,
 }
 
 impl DatadogConfigExtension for LambdaConfig {
@@ -203,9 +383,25 @@ impl DatadogConfigExtension for LambdaConfig {
                 appsec_waf_timeout,
                 api_security_enabled,
                 api_security_sample_delay,
+                trace_remove_integration_service_names_enabled,
                 lambda_durable_function_log_buffer_size,
+                metrics_otel_enabled,
+                trace_experimental_features_enabled,
             ],
-            option: [span_dedup_timeout, api_key_secret_reload_interval, appsec_rules],
+            option: [span_dedup_timeout, api_key_secret_reload_interval, appsec_rules, serverless_error_sampler_enabled, dsm_exchange_name, dsm_kafka_group, otlp_config_metrics_dd_url],
+        );
+
+        if let Some(tps) = source.apm_config.errors_per_second {
+            self.apm_error_tps = Some(tps);
+        }
+
+        // data_streams_enabled (source / DD_DATA_STREAMS_ENABLED) →
+        // dsm_consume_enabled (config)
+        datadog_agent_config::merge_option_to_value!(
+            self,
+            dsm_consume_enabled,
+            source,
+            data_streams_enabled
         );
 
         // Preserve legacy OR-merge semantics: when either env var is
@@ -227,6 +423,68 @@ impl DatadogConfigExtension for LambdaConfig {
             self.custom_metrics_exclude_tags
                 .clone_from(&source.lambda_customer_metrics_exclude_tags);
         }
+
+        // trace_stats_additional_tags (source) → additional_metric_tags (config), and likewise
+        // for the cardinality limit. Merged unconditionally here: `merge_from` runs once per
+        // config source (datadog.yaml, then env vars), so gating on
+        // `trace_experimental_features_enabled` at this point would discard a value read from
+        // datadog.yaml whenever the gate itself only arrives with the later env-var pass.
+        // `apply_experimental_features_gate` applies the gate once, after every source has
+        // merged.
+        if !source.trace_stats_additional_tags.is_empty() {
+            self.additional_metric_tags
+                .clone_from(&source.trace_stats_additional_tags);
+        }
+        if let Some(limit) = source.trace_stats_additional_tags_cardinality_limit {
+            self.additional_metric_tags_cardinality_limit = Some(limit);
+        }
+    }
+}
+
+impl LambdaConfig {
+    /// Effective error trace rescue budget in errored traces per second.
+    ///
+    /// `DD_APM_ERROR_TPS` wins when set. Otherwise the deprecated
+    /// `DD_SERVERLESS_ERROR_SAMPLER_ENABLED=false` is a kill switch, and
+    /// everything else falls back to [`DEFAULT_APM_ERROR_TPS`].
+    #[must_use]
+    pub fn error_sampler_target_tps(&self) -> f64 {
+        match (self.apm_error_tps, self.serverless_error_sampler_enabled) {
+            (Some(tps), _) => tps,
+            (None, Some(false)) => 0.0,
+            _ => DEFAULT_APM_ERROR_TPS,
+        }
+    }
+
+    /// Deprecation warning for `DD_SERVERLESS_ERROR_SAMPLER_ENABLED`, or `None`
+    /// when it is unset.
+    #[must_use]
+    pub fn legacy_error_sampler_warning(&self) -> Option<String> {
+        match (self.apm_error_tps, self.serverless_error_sampler_enabled) {
+            (_, None) => None,
+            (Some(tps), Some(enabled)) => Some(format!(
+                "DD_SERVERLESS_ERROR_SAMPLER_ENABLED (serverless_error_sampler_enabled) is deprecated; its value {enabled} is ignored because DD_APM_ERROR_TPS (apm_config.errors_per_second) is set to {tps}"
+            )),
+            (None, Some(true)) => Some(format!(
+                "DD_SERVERLESS_ERROR_SAMPLER_ENABLED (serverless_error_sampler_enabled) is deprecated and has no effect: error trace rescue uses a default budget of {DEFAULT_APM_ERROR_TPS} traces per second; use DD_APM_ERROR_TPS (apm_config.errors_per_second) to change the budget"
+            )),
+            (None, Some(false)) => Some(String::from(
+                "DD_SERVERLESS_ERROR_SAMPLER_ENABLED (serverless_error_sampler_enabled) is deprecated; set DD_APM_ERROR_TPS (apm_config.errors_per_second) to 0 to disable error trace rescue instead",
+            )),
+        }
+    }
+
+    /// Drop `additional_metric_tags` / `additional_metric_tags_cardinality_limit` unless
+    /// `trace_experimental_features_enabled` is set, matching the Serverless Compatibility
+    /// Layer (`datadog-trace-agent`).
+    ///
+    /// Applied after all config sources have merged, not inside `merge_from`, so that the gate
+    /// and the values it gates can come from different sources in either order.
+    fn apply_experimental_features_gate(&mut self) {
+        if !self.trace_experimental_features_enabled {
+            self.additional_metric_tags.clear();
+            self.additional_metric_tags_cardinality_limit = None;
+        }
     }
 }
 
@@ -234,9 +492,7 @@ impl DatadogConfigExtension for LambdaConfig {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod lambda_config_tests {
-    use datadog_agent_config::{
-        Config as UpstreamConfig, flush_strategy::PeriodicStrategy, get_config_with_extension,
-    };
+    use datadog_agent_config::{Config as UpstreamConfig, flush_strategy::PeriodicStrategy};
     use figment::Jail;
 
     use super::*;
@@ -248,7 +504,9 @@ mod lambda_config_tests {
         Jail::expect_with(|jail| {
             jail.clear_env();
             jail_setup(jail)?;
-            result = Some(get_config_with_extension::<LambdaConfig>(Path::new("")));
+            // `get_config`, not `get_config_with_extension`, so the post-merge
+            // `apply_experimental_features_gate` step is covered too.
+            result = Some(get_config(Path::new("")));
             Ok(())
         });
         result.unwrap()
@@ -536,6 +794,526 @@ mod lambda_config_tests {
         assert!(!config.ext.lambda_extension_compute_stats);
     }
 
+    #[test]
+    fn trace_remove_integration_service_names_defaults_false() {
+        let config = load(|_| Ok(()));
+        assert!(!config.ext.trace_remove_integration_service_names_enabled);
+    }
+
+    #[test]
+    fn trace_remove_integration_service_names_from_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED", "true");
+            Ok(())
+        });
+        assert!(config.ext.trace_remove_integration_service_names_enabled);
+    }
+
+    #[test]
+    fn trace_remove_integration_service_names_from_yaml() {
+        let config = load(|jail| {
+            jail.create_file(
+                "datadog.yaml",
+                "trace_remove_integration_service_names_enabled: true\n",
+            )?;
+            Ok(())
+        });
+        assert!(config.ext.trace_remove_integration_service_names_enabled);
+    }
+
+    #[test]
+    fn dsm_consume_enabled_from_data_streams_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_DATA_STREAMS_ENABLED", "true");
+            Ok(())
+        });
+        assert!(config.ext.dsm_consume_enabled);
+    }
+
+    #[test]
+    fn dsm_consume_enabled_defaults_false() {
+        let config = load(|_| Ok(()));
+        assert!(!config.ext.dsm_consume_enabled);
+    }
+
+    // ---- error trace rescue budget (DD_APM_ERROR_TPS) ----
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn error_sampler_nested_yaml_and_env_precedence() {
+        let cases = [
+            ("apm_config:\n  errors_per_second: 3\n", None, 3.0),
+            ("apm_config:\n  errors_per_second: 2.5\n", None, 2.5),
+            ("apm_config:\n  errors_per_second: 0\n", None, 0.0),
+            ("apm_config:\n  errors_per_second: -1\n", None, -1.0),
+            ("apm_config:\n  errors_per_second: 3\n", Some("4"), 4.0),
+            ("apm_config:\n  errors_per_second: 3\n", Some("abc"), 3.0),
+            ("apm_config:\n  errors_per_second: 3\n", Some("nan"), 3.0),
+            (
+                "apm_config:\n  errors_per_second: abc\n",
+                None,
+                DEFAULT_APM_ERROR_TPS,
+            ),
+            ("apm_config: invalid\n", None, DEFAULT_APM_ERROR_TPS),
+            ("apm_config: [invalid]\n", None, DEFAULT_APM_ERROR_TPS),
+            ("apm_error_tps: 3\n", None, DEFAULT_APM_ERROR_TPS),
+            (
+                "apm_error_tps: 7\napm_config:\n  errors_per_second: 3\n",
+                None,
+                3.0,
+            ),
+            (
+                "apm_config:\n  errors_per_second: 3\n  features: [other_feature]\n",
+                None,
+                3.0,
+            ),
+        ];
+        for (yaml, env, expected) in cases {
+            let config = load(|jail| {
+                jail.create_file("datadog.yaml", &format!("enhanced_metrics: false\n{yaml}"))?;
+                if let Some(value) = env {
+                    jail.set_env("DD_APM_ERROR_TPS", value);
+                }
+                Ok(())
+            });
+            assert_eq!(
+                config.ext.error_sampler_target_tps(),
+                expected,
+                "{yaml:?}, {env:?}"
+            );
+            assert!(!config.ext.enhanced_metrics, "{yaml:?}, {env:?}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn error_sampler_env_prefix_precedence() {
+        let config = load(|jail| {
+            jail.create_file("datadog.yaml", "apm_config:\n  errors_per_second: 3\n")?;
+            jail.set_env("DATADOG_APM_ERROR_TPS", "4");
+            Ok(())
+        });
+        assert_eq!(config.ext.error_sampler_target_tps(), 4.0);
+
+        let config = load(|jail| {
+            jail.set_env("DATADOG_APM_ERROR_TPS", "4");
+            jail.set_env("DD_APM_ERROR_TPS", "5");
+            Ok(())
+        });
+        assert_eq!(config.ext.error_sampler_target_tps(), 5.0);
+    }
+
+    const TPS: &str = "DD_APM_ERROR_TPS";
+    const LEGACY: &str = "DD_SERVERLESS_ERROR_SAMPLER_ENABLED";
+
+    /// One row in the error-sampler resolution table.
+    struct ErrorSamplerCase {
+        name: &'static str,
+        yaml: Option<&'static str>,
+        env: &'static [(&'static str, &'static str)],
+        target: f64,
+        /// Substrings the legacy-flag warning must contain; `None` expects no
+        /// warning.
+        warning_contains: Option<&'static [&'static str]>,
+        /// Whether the raw `apm_error_tps` is unset (missing or rejected).
+        tps_is_none: bool,
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::float_cmp)]
+    fn error_sampler_target_tps_resolution_table() {
+        let cases = [
+            ErrorSamplerCase {
+                name: "default",
+                yaml: None,
+                env: &[],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "env int",
+                yaml: None,
+                env: &[(TPS, "5")],
+                target: 5.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "env float",
+                yaml: None,
+                env: &[(TPS, "2.5")],
+                target: 2.5,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "env padded",
+                yaml: None,
+                env: &[(TPS, " 7 ")],
+                target: 7.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "yaml",
+                yaml: Some("apm_config:\n  errors_per_second: 3\n"),
+                env: &[],
+                target: 3.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "env over yaml",
+                yaml: Some("apm_config:\n  errors_per_second: 3\n"),
+                env: &[(TPS, "4")],
+                target: 4.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "zero",
+                yaml: None,
+                env: &[(TPS, "0")],
+                target: 0.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "negative",
+                yaml: None,
+                env: &[(TPS, "-1")],
+                target: -1.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "large",
+                yaml: None,
+                env: &[(TPS, "1000000000")],
+                target: 1_000_000_000.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "exponent without dot",
+                yaml: None,
+                env: &[(TPS, "1e3")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "exponent with dot",
+                yaml: None,
+                env: &[(TPS, "1.0e3")],
+                target: 1000.0,
+                warning_contains: None,
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "invalid env: empty",
+                yaml: None,
+                env: &[(TPS, "")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid env: text",
+                yaml: None,
+                env: &[(TPS, "abc")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid env: inf",
+                yaml: None,
+                env: &[(TPS, "inf")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid env: nan",
+                yaml: None,
+                env: &[(TPS, "nan")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid env: overflow literal",
+                yaml: None,
+                env: &[(TPS, "1e400")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "non-finite float",
+                yaml: None,
+                env: &[(TPS, "1.0e999")],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid yaml: inf",
+                yaml: Some("apm_config:\n  errors_per_second: .inf\n"),
+                env: &[],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid yaml: nan",
+                yaml: Some("apm_config:\n  errors_per_second: .nan\n"),
+                env: &[],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: None,
+                tps_is_none: true,
+            },
+            // `lambda_extension_compute_stats` does not participate in this
+            // resolution; both sources and both values are still exercised
+            // across these two cases.
+            ErrorSamplerCase {
+                name: "legacy env true, compute stats false",
+                yaml: None,
+                env: &[
+                    (LEGACY, "true"),
+                    ("DD_LAMBDA_EXTENSION_COMPUTE_STATS", "false"),
+                ],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: Some(&["deprecated"]),
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "legacy yaml true, compute stats true",
+                yaml: Some(
+                    "serverless_error_sampler_enabled: true\nlambda_extension_compute_stats: true\n",
+                ),
+                env: &[],
+                target: DEFAULT_APM_ERROR_TPS,
+                warning_contains: Some(&["deprecated"]),
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "legacy false",
+                yaml: None,
+                env: &[(LEGACY, "false")],
+                target: 0.0,
+                warning_contains: Some(&[
+                    "set DD_APM_ERROR_TPS (apm_config.errors_per_second) to 0",
+                ]),
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "legacy yaml false",
+                yaml: Some("serverless_error_sampler_enabled: false\n"),
+                env: &[],
+                target: 0.0,
+                warning_contains: Some(&[
+                    "DD_SERVERLESS_ERROR_SAMPLER_ENABLED (serverless_error_sampler_enabled)",
+                    "set DD_APM_ERROR_TPS (apm_config.errors_per_second) to 0",
+                ]),
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "both, tps 5 + legacy false",
+                yaml: None,
+                env: &[(TPS, "5"), (LEGACY, "false")],
+                target: 5.0,
+                warning_contains: Some(&[
+                    "DD_APM_ERROR_TPS (apm_config.errors_per_second) is set to 5",
+                    "its value false is ignored",
+                ]),
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "both, tps 0 + legacy true",
+                yaml: None,
+                env: &[(TPS, "0"), (LEGACY, "true")],
+                target: 0.0,
+                warning_contains: Some(&[
+                    "DD_APM_ERROR_TPS (apm_config.errors_per_second) is set to 0",
+                    "its value true is ignored",
+                ]),
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "cross-source",
+                yaml: Some("apm_config:\n  errors_per_second: 5\n"),
+                env: &[(LEGACY, "false")],
+                target: 5.0,
+                warning_contains: Some(&[
+                    "DD_APM_ERROR_TPS (apm_config.errors_per_second) is set to 5",
+                    "its value false is ignored",
+                ]),
+                tps_is_none: false,
+            },
+            ErrorSamplerCase {
+                name: "invalid tps + legacy false",
+                yaml: None,
+                env: &[(TPS, "abc"), (LEGACY, "false")],
+                target: 0.0,
+                warning_contains: Some(&[
+                    "set DD_APM_ERROR_TPS (apm_config.errors_per_second) to 0",
+                ]),
+                tps_is_none: true,
+            },
+            ErrorSamplerCase {
+                name: "invalid env over valid yaml + legacy false",
+                yaml: Some("apm_config:\n  errors_per_second: 5\n"),
+                env: &[(TPS, "abc"), (LEGACY, "false")],
+                target: 5.0,
+                warning_contains: Some(&[
+                    "DD_APM_ERROR_TPS (apm_config.errors_per_second) is set to 5",
+                    "its value false is ignored",
+                ]),
+                tps_is_none: false,
+            },
+        ];
+
+        for case in cases {
+            let name = case.name;
+            let config = load(|jail| {
+                if let Some(yaml) = case.yaml {
+                    jail.create_file("datadog.yaml", yaml)?;
+                }
+                for (key, value) in case.env {
+                    jail.set_env(key, value);
+                }
+                Ok(())
+            });
+
+            assert_eq!(
+                config.ext.error_sampler_target_tps(),
+                case.target,
+                "case {name:?}: unexpected effective target TPS"
+            );
+            assert_eq!(
+                config.ext.apm_error_tps.is_none(),
+                case.tps_is_none,
+                "case {name:?}: unexpected raw apm_error_tps {:?}",
+                config.ext.apm_error_tps
+            );
+
+            match (
+                case.warning_contains,
+                config.ext.legacy_error_sampler_warning(),
+            ) {
+                (None, None) => {}
+                (Some(needles), Some(message)) => {
+                    assert!(
+                        !message.contains("removed"),
+                        "case {name:?}: deprecation warning must not promise removal: {message}"
+                    );
+                    for needle in needles {
+                        assert!(
+                            message.contains(needle),
+                            "case {name:?}: warning {message:?} must contain {needle:?}"
+                        );
+                    }
+                    if config.ext.serverless_error_sampler_enabled == Some(true)
+                        && config.ext.apm_error_tps.is_none()
+                    {
+                        assert_eq!(
+                            message,
+                            format!(
+                                "DD_SERVERLESS_ERROR_SAMPLER_ENABLED (serverless_error_sampler_enabled) is deprecated and has no effect: error trace rescue uses a default budget of {DEFAULT_APM_ERROR_TPS} traces per second; use DD_APM_ERROR_TPS (apm_config.errors_per_second) to change the budget"
+                            ),
+                            "case {name:?}: warning must describe the default rescue budget"
+                        );
+                    }
+                }
+                (expected, actual) => {
+                    panic!(
+                        "case {name:?}: expected warning containing {expected:?}, got {actual:?}"
+                    )
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn default_apm_error_tps_matches_shared_sampler_default() {
+        assert_eq!(
+            DEFAULT_APM_ERROR_TPS,
+            datadog_agent_trace_sampler::ErrorSamplerConfig::default().target_tps
+        );
+    }
+
+    // ---- APM features (DD_APM_FEATURES, error_rare_sample_tracer_drop) ----
+
+    #[test]
+    fn apm_features_defaults_to_empty() {
+        let config = load(|_| Ok(()));
+        assert!(config.apm_features.is_empty());
+        assert!(!crate::traces::trace_processor::error_rare_sample_tracer_drop_enabled(&config));
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn apm_features_error_rare_sample_tracer_drop_from_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_APM_FEATURES", "error_rare_sample_tracer_drop");
+            Ok(())
+        });
+        assert_eq!(config.apm_features, ["error_rare_sample_tracer_drop"]);
+        assert!(crate::traces::trace_processor::error_rare_sample_tracer_drop_enabled(&config));
+        // The feature only widens rescue eligibility; it must not change the
+        // rescue budget.
+        assert_eq!(config.ext.error_sampler_target_tps(), DEFAULT_APM_ERROR_TPS);
+    }
+
+    #[test]
+    fn apm_features_comma_separated_list_from_env() {
+        let config = load(|jail| {
+            jail.set_env(
+                "DD_APM_FEATURES",
+                "some_other_feature,error_rare_sample_tracer_drop",
+            );
+            Ok(())
+        });
+        assert_eq!(
+            config.apm_features,
+            ["some_other_feature", "error_rare_sample_tracer_drop"]
+        );
+        assert!(crate::traces::trace_processor::error_rare_sample_tracer_drop_enabled(&config));
+    }
+
+    #[test]
+    fn apm_features_space_separated_list_from_env() {
+        let config = load(|jail| {
+            jail.set_env(
+                "DD_APM_FEATURES",
+                "some_other_feature error_rare_sample_tracer_drop",
+            );
+            Ok(())
+        });
+        assert_eq!(
+            config.apm_features,
+            ["some_other_feature", "error_rare_sample_tracer_drop"]
+        );
+        assert!(crate::traces::trace_processor::error_rare_sample_tracer_drop_enabled(&config));
+    }
+
+    #[test]
+    fn apm_features_unrelated_feature_does_not_enable_error_rare_sample_tracer_drop() {
+        let config = load(|jail| {
+            jail.set_env(
+                "DD_APM_FEATURES",
+                "disable_operation_and_resource_name_logic_v2",
+            );
+            Ok(())
+        });
+        assert!(!crate::traces::trace_processor::error_rare_sample_tracer_drop_enabled(&config));
+    }
+
     // ---- Duration fields ----
 
     #[test]
@@ -708,5 +1486,103 @@ mod lambda_config_tests {
         });
         // Default is true.
         assert!(config.ext.enhanced_metrics);
+    }
+
+    // ---- additional_metric_tags (span-derived primary tags), gated on
+    // trace_experimental_features_enabled, matching the Serverless Compatibility Layer
+    // (datadog-trace-agent) ----
+
+    #[test]
+    fn additional_metric_tags_ignored_when_experimental_features_disabled() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_STATS_ADDITIONAL_TAGS", "region,tenant_id");
+            Ok(())
+        });
+        assert!(!config.ext.trace_experimental_features_enabled);
+        assert!(config.ext.additional_metric_tags.is_empty());
+    }
+
+    #[test]
+    fn additional_metric_tags_from_env_when_trace_experimental_features_enabled() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true");
+            jail.set_env("DD_TRACE_STATS_ADDITIONAL_TAGS", "region, tenant_id");
+            Ok(())
+        });
+        assert!(config.ext.trace_experimental_features_enabled);
+        assert_eq!(
+            config.ext.additional_metric_tags,
+            vec!["region".to_string(), "tenant_id".to_string()]
+        );
+    }
+
+    #[test]
+    fn additional_metric_tags_cardinality_limit_ignored_when_experimental_features_disabled() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", "5");
+            Ok(())
+        });
+        assert_eq!(config.ext.additional_metric_tags_cardinality_limit, None);
+    }
+
+    #[test]
+    fn additional_metric_tags_cardinality_limit_from_env_when_experimental_gate_enabled() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true");
+            jail.set_env("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", "5");
+            Ok(())
+        });
+        assert_eq!(config.ext.additional_metric_tags_cardinality_limit, Some(5));
+    }
+
+    #[test]
+    fn additional_metric_tags_cardinality_limit_invalid_value_falls_back_to_none() {
+        let config = load(|jail| {
+            jail.set_env("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true");
+            jail.set_env(
+                "DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT",
+                "not-a-number",
+            );
+            Ok(())
+        });
+        assert_eq!(config.ext.additional_metric_tags_cardinality_limit, None);
+    }
+
+    /// The gate and the values it gates may come from different config sources. Sources merge
+    /// one at a time (datadog.yaml first, then env vars), so gating during the merge would
+    /// drop the yaml values before the env-var pass ever enables the gate.
+    #[test]
+    fn additional_metric_tags_from_yaml_survive_an_env_only_experimental_gate() {
+        let config = load(|jail| {
+            jail.create_file(
+                "datadog.yaml",
+                "trace_stats_additional_tags: \"region,zone\"\n\
+                 trace_stats_additional_tags_cardinality_limit: 7\n",
+            )?;
+            jail.set_env("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true");
+            Ok(())
+        });
+        assert_eq!(
+            config.ext.additional_metric_tags,
+            vec!["region".to_string(), "zone".to_string()]
+        );
+        assert_eq!(config.ext.additional_metric_tags_cardinality_limit, Some(7));
+    }
+
+    /// The mirror of the above: an env-var gate of `false` must still win over yaml values.
+    #[test]
+    fn additional_metric_tags_from_yaml_dropped_when_env_disables_the_gate() {
+        let config = load(|jail| {
+            jail.create_file(
+                "datadog.yaml",
+                "trace_experimental_features_enabled: true\n\
+                 trace_stats_additional_tags: \"region,zone\"\n\
+                 trace_stats_additional_tags_cardinality_limit: 7\n",
+            )?;
+            jail.set_env("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "false");
+            Ok(())
+        });
+        assert!(config.ext.additional_metric_tags.is_empty());
+        assert_eq!(config.ext.additional_metric_tags_cardinality_limit, None);
     }
 }

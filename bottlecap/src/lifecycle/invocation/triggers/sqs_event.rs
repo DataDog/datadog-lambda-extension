@@ -1,8 +1,10 @@
 use crate::config::aws::get_aws_partition_by_region;
 use crate::lifecycle::invocation::{
+    base64_to_string,
     processor::MS_TO_NS,
     triggers::{
-        DATADOG_CARRIER_KEY, FUNCTION_TRIGGER_EVENT_SOURCE_TAG, ServiceNameResolver, Trigger,
+        DATADOG_CARRIER_KEY, DsmCheckpointInput, FUNCTION_TRIGGER_EVENT_SOURCE_TAG,
+        ServiceNameResolver, Trigger, dsm_checkpoints_from_records,
         event_bridge_event::EventBridgeEvent,
         sns_event::{SnsEntity, SnsRecord},
     },
@@ -177,10 +179,24 @@ impl Trigger for SqsRecord {
     fn get_carrier(&self) -> HashMap<String, String> {
         let carrier = HashMap::new();
 
-        if let Some(ma) = self.message_attributes.get(DATADOG_CARRIER_KEY)
-            && let Some(string_value) = &ma.string_value
-        {
-            return serde_json::from_str(string_value).unwrap_or_default();
+        if let Some(ma) = self.message_attributes.get(DATADOG_CARRIER_KEY) {
+            // dataType may carry a custom label suffix, e.g. "String.foo" or "Binary.foo".
+            if ma.data_type.starts_with("String") {
+                if let Some(string_value) = &ma.string_value {
+                    return serde_json::from_str(string_value).unwrap_or_default();
+                }
+            } else if ma.data_type.starts_with("Binary") {
+                if let Some(binary_value) = &ma.binary_value
+                    && let Ok(carrier) = base64_to_string(binary_value)
+                {
+                    return serde_json::from_str(&carrier).unwrap_or_default();
+                }
+            } else {
+                debug!(
+                    "Unsupported dataType in SQS message attribute: {}",
+                    ma.data_type
+                );
+            }
         }
 
         // Check for SNS event sent through SQS
@@ -201,6 +217,28 @@ impl Trigger for SqsRecord {
 
     fn is_async(&self) -> bool {
         true
+    }
+
+    fn get_dsm_edge_tags(&self) -> Option<Vec<String>> {
+        // queue name = last `:` segment of the event source ARN.
+        let queue = self
+            .event_source_arn
+            .split(':')
+            .next_back()
+            .unwrap_or_default();
+        Some(vec![
+            "direction:in".to_string(),
+            format!("topic:{queue}"),
+            "type:sqs".to_string(),
+        ])
+    }
+
+    fn get_payload_size_bytes(&self) -> f64 {
+        self.body.len() as f64
+    }
+
+    fn get_dsm_checkpoints(&self, payload: &Value) -> Vec<DsmCheckpointInput> {
+        dsm_checkpoints_from_records::<SqsRecord>(payload)
     }
 }
 
@@ -232,10 +270,18 @@ pub(crate) fn extract_trace_context_from_aws_trace_header(
     let mut trace_id = String::new();
     let mut parent_id = String::new();
     let mut sampled = String::new();
+    // `dd-trace-java` is the only tracer that plants context here, and it zeroes the high 32 bits
+    // of the ID section; an AWS-generated ID has random hex there. It ignores headers without
+    // that padding on extract (`XRayHttpCodec`), and so did the Go extension (`rootRegex`).
+    let mut datadog_planted = false;
 
     for part in value.split(';') {
         if part.starts_with("Root=") {
-            trace_id = part[24..].to_string();
+            // `Root=1-<8 hex epoch>-<24 hex id>`: the ID section starts at 16, and the trace ID
+            // Datadog uses is its low 16 hex digits.
+            let id_section = part.get(16..)?;
+            datadog_planted = id_section.starts_with("00000000");
+            trace_id = id_section.get(8..).unwrap_or_default().to_string();
         } else if let Some(parent_part) = part.strip_prefix("Parent=") {
             parent_id = parent_part.to_string();
         } else if part.starts_with("Sampled=") && sampled.is_empty() {
@@ -254,7 +300,18 @@ pub(crate) fn extract_trace_context_from_aws_trace_header(
         return None;
     }
 
-    let sampling_priority = i8::from(sampled == "1");
+    // Whether `Sampled` is a decision we can act on depends on who wrote the header.
+    let sampling_priority = match (datadog_planted, sampled.as_str()) {
+        // A keep is safe to honor whoever wrote it: the cost is over-retention, not lost spans.
+        (_, "1") => Some("1"),
+        // `dd-trace-java` planted this header, so the drop is Datadog's own decision.
+        (true, "0") => Some("0"),
+        // X-Ray's drop, or no decision at all: X-Ray tracing is off, or `dd-trace-java` wrote the
+        // header before its priority was set, so it omitted `Sampled`. Leaving the priority unset
+        // lets the tracer sample; sending 0 would drop its spans on someone else's behalf.
+        _ => None,
+    }
+    .and_then(|priority| priority.parse().ok());
 
     Some(SpanContext {
         // the context from AWS Header is used by Datadog only and does not contain the upper
@@ -262,7 +319,7 @@ pub(crate) fn extract_trace_context_from_aws_trace_header(
         trace_id: u128::from(trace_id),
         span_id: parent_id,
         sampling: Sampling {
-            priority: sampling_priority.to_string().parse().ok(),
+            priority: sampling_priority,
             mechanism: None,
         },
         origin: None,
@@ -398,6 +455,89 @@ mod tests {
     }
 
     #[test]
+    fn test_get_dsm_checkpoints_one_per_record() {
+        // Build a two-record batch from the single-record fixture, giving each
+        // record a distinct queue and a distinct pathway carrier.
+        let json = read_json_file("sqs_event.json");
+        let mut payload: Value =
+            serde_json::from_str(&json).expect("Failed to deserialize into Value");
+        let records = payload["Records"].as_array().expect("Records array");
+        let mut first = records[0].clone();
+        let mut second = records[0].clone();
+
+        first["eventSourceARN"] = Value::from("arn:aws:sqs:us-east-1:123456789012:QueueA");
+        first["messageAttributes"]["_datadog"]["stringValue"] =
+            Value::from("{\"x-datadog-trace-id\":\"111\",\"dd-pathway-ctx-base64\":\"ctxA\"}");
+
+        second["eventSourceARN"] = Value::from("arn:aws:sqs:us-east-1:123456789012:QueueB");
+        second["messageAttributes"]["_datadog"]["stringValue"] =
+            Value::from("{\"x-datadog-trace-id\":\"222\",\"dd-pathway-ctx-base64\":\"ctxB\"}");
+
+        payload["Records"] = Value::from(vec![first, second]);
+
+        let trigger = SqsRecord::new(payload.clone()).expect("Failed to deserialize SqsRecord");
+        let checkpoints = trigger.get_dsm_checkpoints(&payload);
+
+        assert_eq!(checkpoints.len(), 2, "expected one checkpoint per record");
+
+        assert_eq!(
+            checkpoints[0].edge_tags,
+            vec![
+                "direction:in".to_string(),
+                "topic:QueueA".to_string(),
+                "type:sqs".to_string(),
+            ]
+        );
+        assert_eq!(
+            checkpoints[0].carrier.get("dd-pathway-ctx-base64"),
+            Some(&"ctxA".to_string())
+        );
+
+        assert_eq!(
+            checkpoints[1].edge_tags,
+            vec![
+                "direction:in".to_string(),
+                "topic:QueueB".to_string(),
+                "type:sqs".to_string(),
+            ]
+        );
+        assert_eq!(
+            checkpoints[1].carrier.get("dd-pathway-ctx-base64"),
+            Some(&"ctxB".to_string())
+        );
+    }
+
+    #[test]
+    fn test_get_dsm_checkpoints_payload_size() {
+        // Each checkpoint's payload_size_bytes must equal the UTF-8 byte length
+        // of its record's `body` field.
+        let json = read_json_file("sqs_event.json");
+        let mut payload: Value =
+            serde_json::from_str(&json).expect("Failed to deserialize into Value");
+        let records = payload["Records"].as_array().expect("Records array");
+        let mut first = records[0].clone();
+        let mut second = records[0].clone();
+        first["body"] = Value::from("hello"); // 5 bytes
+        second["body"] = Value::from("world!"); // 6 bytes
+        payload["Records"] = Value::from(vec![first, second]);
+
+        let trigger = SqsRecord::new(payload.clone()).expect("Failed to deserialize SqsRecord");
+        let checkpoints = trigger.get_dsm_checkpoints(&payload);
+
+        assert_eq!(checkpoints.len(), 2);
+        assert!(
+            (checkpoints[0].payload_size_bytes - 5.0).abs() < f64::EPSILON,
+            "expected 5.0, got {}",
+            checkpoints[0].payload_size_bytes
+        );
+        assert!(
+            (checkpoints[1].payload_size_bytes - 6.0).abs() < f64::EPSILON,
+            "expected 6.0, got {}",
+            checkpoints[1].payload_size_bytes
+        );
+    }
+
+    #[test]
     fn test_get_carrier() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
@@ -412,6 +552,50 @@ mod tests {
             (
                 "x-datadog-parent-id".to_string(),
                 "7431398482019833808".to_string(),
+            ),
+            ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+        ]);
+
+        assert_eq!(carrier, expected);
+    }
+
+    #[test]
+    fn test_get_carrier_binary() {
+        let json = read_json_file("sqs_event_binary.json");
+        let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
+        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let carrier = event.get_carrier();
+
+        let expected = HashMap::from([
+            (
+                "x-datadog-trace-id".to_string(),
+                "1111111111111111111".to_string(),
+            ),
+            (
+                "x-datadog-parent-id".to_string(),
+                "2222222222222222222".to_string(),
+            ),
+            ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+        ]);
+
+        assert_eq!(carrier, expected);
+    }
+
+    #[test]
+    fn test_get_carrier_binary_custom_label() {
+        let json = read_json_file("sqs_event_binary_custom_label.json");
+        let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
+        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let carrier = event.get_carrier();
+
+        let expected = HashMap::from([
+            (
+                "x-datadog-trace-id".to_string(),
+                "3333333333333333333".to_string(),
+            ),
+            (
+                "x-datadog-parent-id".to_string(),
+                "4444444444444444444".to_string(),
             ),
             ("x-datadog-sampling-priority".to_string(), "1".to_string()),
         ]);
@@ -473,6 +657,31 @@ mod tests {
         ]);
 
         assert_eq!(carrier, expected);
+    }
+
+    #[test]
+    fn test_get_carrier_from_binary_message_attribute() {
+        // SNS -> SQS raw message delivery: `_datadog` is a top-level SQS Binary
+        // attribute whose `binaryValue` is base64-encoded carrier JSON, and the
+        // body is the raw published message (no SNS envelope).
+        let json = read_json_file("sqs_binary_event.json");
+        let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
+        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let carrier = event.get_carrier();
+
+        assert_eq!(
+            carrier.get("dd-pathway-ctx-base64").map(String::as_str),
+            Some("Ev+XMfNJ31T+hcjp+Gf+hcjp+Gc="),
+            "DSM pathway context must be extracted from the Binary attribute"
+        );
+        assert_eq!(
+            carrier.get("x-datadog-trace-id").map(String::as_str),
+            Some("2522563026513800488")
+        );
+        assert_eq!(
+            carrier.get("x-datadog-parent-id").map(String::as_str),
+            Some("1052921069172192507")
+        );
     }
 
     #[test]
@@ -613,8 +822,10 @@ mod tests {
             SpanContext {
                 trace_id: 130_944_522_478_755_159,
                 span_id: 9_032_698_535_745_367_362,
+                // This fixture's root ID has non-zero high bits, i.e. AWS generated it rather
+                // than a Datadog library, so its `Sampled=0` is not propagated as a drop.
                 sampling: Sampling {
-                    priority: "0".parse().ok(),
+                    priority: None,
                     mechanism: None,
                 },
                 origin: None,
@@ -622,5 +833,72 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn aws_generated_root_id_not_sampled_leaves_priority_unset() {
+        let context = extract_trace_context_from_aws_trace_header(Some(
+            "Root=1-64cc2edd-112fbf1701d1355973a11d57;Parent=7d5a9776024b2d42;Sampled=0"
+                .to_string(),
+        ))
+        .expect("failed to extract context");
+
+        // X-Ray's decision, not Datadog's: keep the IDs, let the tracer sample.
+        assert_eq!(context.sampling.priority, None);
+        assert_eq!(context.trace_id, 130_944_522_478_755_159);
+    }
+
+    #[test]
+    fn datadog_planted_root_id_not_sampled_drops() {
+        let context = extract_trace_context_from_aws_trace_header(Some(
+            "Root=1-68029e8a-0000000035578e774943fd9d;Parent=76c040bdc454a7ac;Sampled=0"
+                .to_string(),
+        ))
+        .expect("failed to extract context");
+
+        // Zeroed high bits mean a Datadog library wrote this, so `Sampled=0` is our own decision.
+        assert_eq!(context.sampling.priority, "0".parse().ok());
+    }
+
+    #[test]
+    fn datadog_planted_root_id_without_sampled_leaves_priority_unset() {
+        let context = extract_trace_context_from_aws_trace_header(Some(
+            "Root=1-68029e8a-0000000035578e774943fd9d;Parent=76c040bdc454a7ac".to_string(),
+        ))
+        .expect("failed to extract context");
+
+        // `dd-trace-java` omits `Sampled` when the priority isn't set yet, so there's no
+        // decision to carry.
+        assert_eq!(context.sampling.priority, None);
+    }
+
+    #[test]
+    fn datadog_planted_root_id_sampled_keeps() {
+        let context = extract_trace_context_from_aws_trace_header(Some(
+            "Root=1-68029e8a-0000000035578e774943fd9d;Parent=76c040bdc454a7ac;Sampled=1"
+                .to_string(),
+        ))
+        .expect("failed to extract context");
+
+        assert_eq!(context.sampling.priority, "1".parse().ok());
+    }
+
+    #[test]
+    fn truncated_root_does_not_panic() {
+        assert!(
+            extract_trace_context_from_aws_trace_header(Some("Root=1-64cc".to_string())).is_none()
+        );
+    }
+
+    #[test]
+    fn aws_generated_root_id_sampled_keeps_priority() {
+        let context = extract_trace_context_from_aws_trace_header(Some(
+            "Root=1-64cc2edd-112fbf1701d1355973a11d57;Parent=7d5a9776024b2d42;Sampled=1"
+                .to_string(),
+        ))
+        .expect("failed to extract context");
+
+        assert_eq!(context.sampling.priority, "1".parse().ok());
+        assert_eq!(context.trace_id, 130_944_522_478_755_159);
     }
 }
