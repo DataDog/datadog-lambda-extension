@@ -115,6 +115,11 @@ pub struct LambdaConfig {
     pub api_security_sample_delay: Duration,
     pub custom_metrics_exclude_tags: Vec<String>,
 
+    /// When true, a `DD_TAGS` key replaces the same key on incoming `DogStatsD`
+    /// metrics instead of both values being sent. Keys match on their letters and
+    /// digits, ignoring case, so `Website_ID` matches `website_id`. Defaults to `false`.
+    pub tags_override_metric_tags: bool,
+
     /// When true, inferred (synthetic) event-source spans report the function's
     /// base service (`DD_SERVICE`) instead of the AWS resource/instance
     /// representation. An explicit `DD_SERVICE_MAPPING` entry still wins.
@@ -191,6 +196,7 @@ impl Default for LambdaConfig {
             api_security_enabled: true,
             api_security_sample_delay: Duration::from_secs(30),
             custom_metrics_exclude_tags: Vec::new(),
+            tags_override_metric_tags: false,
             trace_remove_integration_service_names_enabled: false,
             lambda_durable_function_log_buffer_size: 5,
             dsm_consume_enabled: false,
@@ -313,6 +319,10 @@ pub struct LambdaConfigSource {
     #[serde(deserialize_with = "deser_csv")]
     pub lambda_customer_metrics_exclude_tags: Vec<String>,
 
+    /// `DD_TAGS_OVERRIDE_METRIC_TAGS`
+    #[serde(deserialize_with = "deser_opt_bool")]
+    pub tags_override_metric_tags: Option<bool>,
+
     /// `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED` — when true, inferred
     /// (synthetic) event-source spans use `DD_SERVICE` rather than the AWS
     /// resource/instance name. Defaults to `false`.
@@ -383,6 +393,7 @@ impl DatadogConfigExtension for LambdaConfig {
                 appsec_waf_timeout,
                 api_security_enabled,
                 api_security_sample_delay,
+                tags_override_metric_tags,
                 trace_remove_integration_service_names_enabled,
                 lambda_durable_function_log_buffer_size,
                 metrics_otel_enabled,
@@ -792,6 +803,15 @@ mod lambda_config_tests {
     fn lambda_extension_compute_stats_defaults_false() {
         let config = load(|_| Ok(()));
         assert!(!config.ext.lambda_extension_compute_stats);
+    }
+
+    #[test]
+    fn tags_override_metric_tags_from_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_TAGS_OVERRIDE_METRIC_TAGS", "true");
+            Ok(())
+        });
+        assert!(config.ext.tags_override_metric_tags);
     }
 
     #[test]

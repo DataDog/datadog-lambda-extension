@@ -148,6 +148,28 @@ impl IntakeRequest {
         };
         names.map_err(|e| format!("{} {}: undecodable metrics: {e}", self.method, self.path))
     }
+
+    /// Tags of the first sketch or series named `name` in a `/api/beta/sketches` or
+    /// `/api/v2/series` body, `None` when no metric has that name.
+    pub fn metric_tags(&self, name: &str) -> Result<Option<Vec<String>>, String> {
+        let body = self.decoded_body()?;
+        let tags = match self.path.as_str() {
+            "/api/beta/sketches" => SketchPayload::parse_from_bytes(&body).map(|p| {
+                p.sketches
+                    .iter()
+                    .find(|m| &*m.metric == name)
+                    .map(|m| m.tags.iter().map(ToString::to_string).collect())
+            }),
+            "/api/v2/series" => MetricPayload::parse_from_bytes(&body).map(|p| {
+                p.series
+                    .iter()
+                    .find(|m| &*m.metric == name)
+                    .map(|m| m.tags.iter().map(ToString::to_string).collect())
+            }),
+            _ => return Err(format!("{} {}: not a metrics path", self.method, self.path)),
+        };
+        tags.map_err(|e| format!("{} {}: undecodable metrics: {e}", self.method, self.path))
+    }
 }
 
 #[derive(Clone)]
