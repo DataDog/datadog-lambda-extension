@@ -793,8 +793,6 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         )));
 
-        // Errors that are not AWS error responses are transient, and their message is not passed
-        // on.
         let other: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::new(
             std::io::ErrorKind::InvalidData,
             "SECRET_SENTINEL",

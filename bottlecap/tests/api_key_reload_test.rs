@@ -10,10 +10,6 @@
 )]
 
 //! A rotated API key (`DD_API_KEY_SECRET_RELOAD_INTERVAL`) reaches the metrics flusher.
-//!
-//! The `ApiKeyFactory` re-resolves the key once the reload interval has elapsed. The test
-//! flushes, rotates the key, waits out the reload interval, flushes again, and checks the
-//! `DD-API-KEY` the intake received.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -35,7 +31,6 @@ use harness::prelude::*;
 const OLD_KEY: &str = "0000000000000000000000000000000a";
 const NEW_KEY: &str = "0000000000000000000000000000000b";
 
-/// How soon the factory may re-resolve the key.
 const RELOAD_INTERVAL: Duration = ms(100);
 
 #[tokio::test]
