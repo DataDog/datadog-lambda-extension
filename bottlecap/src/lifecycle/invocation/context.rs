@@ -749,14 +749,13 @@ mod tests {
             total_user_time_ms: 100f64,
             total_system_time_ms: 53.0,
             total_idle_time_ms: 20f64,
+            total_time_ms: 173f64,
             individual_cpu_idle_times,
         });
 
-        let uptime_offset = Some(50f64);
         let enhanced_metric_data = Some(EnhancedMetricData {
             network_offset,
             cpu_offset,
-            uptime_offset,
         });
 
         buffer.add_enhanced_metric_data(&request_id, enhanced_metric_data.clone());
