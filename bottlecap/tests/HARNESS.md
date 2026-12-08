@@ -29,6 +29,7 @@ a test whose expected behavior is a design choice, not a plain bug.
 | `tests/config_robustness_test.rs` | Wrong-typed config values. |
 | `tests/port_conflict_test.rs` | Another process holds port 8124 or 8126. |
 | `tests/proxy_tls_test.rs` | `DD_PROXY_HTTPS` + `DD_TLS_CERT_FILE`: a trace reaches a private-CA HTTPS intake through a CONNECT proxy (a TLS front over `FaultIntake`, a CONNECT proxy that only tunnels to it). |
+| `tests/dogstatsd_tags_test.rs` | `DD_TAGS_OVERRIDE_METRIC_TAGS`: a `DD_TAGS` key replaces the same key on a metric the function sends to DogStatsD. |
 | `.config/nextest.toml` | `fixed-ports` test group (`max-threads = 1`) for these binaries. |
 
 ## Write a new fault test in 10 lines
