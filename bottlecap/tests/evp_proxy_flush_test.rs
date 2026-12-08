@@ -51,11 +51,15 @@ async fn flag_event_batch_is_flushed_with_api_key_and_origin_headers() {
     headers.insert("content-type", "application/json".parse().unwrap());
     headers.insert("dd-evp-origin", "dd-trace-js".parse().unwrap());
     headers.insert("dd-evp-origin-version", "5.80.0".parse().unwrap());
-    aggregator.lock().await.add(ProxyRequest {
-        headers,
-        body: r#"{"exposures":[{"flag":{"key":"harness-exposed-flag"}}]}"#.into(),
-        target_url: format!("{}/api/v2/exposures", intake.url()),
-    });
+    aggregator
+        .lock()
+        .await
+        .add(ProxyRequest {
+            headers,
+            body: r#"{"exposures":[{"flag":{"key":"harness-exposed-flag"}}]}"#.into(),
+            target_url: format!("{}/api/v2/exposures", intake.url()),
+        })
+        .expect("queue has room");
     // Test-only client towards a local intake; the FIPS adapter is what production uses.
     let client = create_reqwest_client_builder()
         .expect("client builder")

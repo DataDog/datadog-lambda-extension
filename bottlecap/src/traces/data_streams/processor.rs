@@ -137,7 +137,9 @@ impl DsmProcessor {
             "DSM: enqueued pipeline stats payload ({} bytes gzipped)",
             request.body.len()
         );
-        self.proxy_aggregator.lock().await.add(request);
+        if let Err(e) = self.proxy_aggregator.lock().await.add(request) {
+            warn!("DSM: dropped pipeline stats payload: {e}");
+        }
     }
 }
 
