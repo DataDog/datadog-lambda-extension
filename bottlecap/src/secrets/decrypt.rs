@@ -377,7 +377,7 @@ async fn decrypt_aws_kms(
     } else {
         let json_body = &serde_json::json!({
             "CiphertextBlob": kms_key,
-            "encryptionContext": { "LambdaFunctionName": aws_config.function_name }
+            "EncryptionContext": { "LambdaFunctionName": aws_config.function_name }
         });
 
         let headers = build_get_secret_signed_headers(
