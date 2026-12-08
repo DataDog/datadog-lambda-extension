@@ -814,7 +814,7 @@ dependencies = [
 [[package]]
 name = "datadog-agent-config"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=c84205699b426b2cb0371c252a3919126206ac6e#c84205699b426b2cb0371c252a3919126206ac6e"
+source = "git+https://github.com/DataDog/serverless-components?rev=e3007e69c6510dbfca556efe04223b012ff156fa#e3007e69c6510dbfca556efe04223b012ff156fa"
 dependencies = [
  "datadog-opentelemetry",
  "dogstatsd",
@@ -832,12 +832,12 @@ dependencies = [
 [[package]]
 name = "datadog-agent-trace-sampler"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=c84205699b426b2cb0371c252a3919126206ac6e#c84205699b426b2cb0371c252a3919126206ac6e"
+source = "git+https://github.com/DataDog/serverless-components?rev=e3007e69c6510dbfca556efe04223b012ff156fa#e3007e69c6510dbfca556efe04223b012ff156fa"
 
 [[package]]
 name = "datadog-fips"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=c84205699b426b2cb0371c252a3919126206ac6e#c84205699b426b2cb0371c252a3919126206ac6e"
+source = "git+https://github.com/DataDog/serverless-components?rev=e3007e69c6510dbfca556efe04223b012ff156fa#e3007e69c6510dbfca556efe04223b012ff156fa"
 dependencies = [
  "aws-lc-rs",
  "reqwest",
@@ -905,7 +905,7 @@ dependencies = [
 [[package]]
 name = "datadog-serverless-logging"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=c84205699b426b2cb0371c252a3919126206ac6e#c84205699b426b2cb0371c252a3919126206ac6e"
+source = "git+https://github.com/DataDog/serverless-components?rev=e3007e69c6510dbfca556efe04223b012ff156fa#e3007e69c6510dbfca556efe04223b012ff156fa"
 dependencies = [
  "tracing-subscriber",
 ]
@@ -998,7 +998,7 @@ dependencies = [
 [[package]]
 name = "dogstatsd"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=c84205699b426b2cb0371c252a3919126206ac6e#c84205699b426b2cb0371c252a3919126206ac6e"
+source = "git+https://github.com/DataDog/serverless-components?rev=e3007e69c6510dbfca556efe04223b012ff156fa#e3007e69c6510dbfca556efe04223b012ff156fa"
 dependencies = [
  "datadog-protos",
  "ddsketch-agent",
