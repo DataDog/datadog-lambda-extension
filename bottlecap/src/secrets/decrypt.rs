@@ -148,14 +148,18 @@ impl std::fmt::Display for AwsApiError {
 impl std::error::Error for AwsApiError {}
 
 /// Reads the AWS error type from a JSON error body. AWS sends either `ResourceNotFoundException`
-/// or a namespaced form such as `com.amazonaws.kms#NotFoundException`.
+/// or a namespaced form such as `com.amazonaws.kms#NotFoundException`, optionally followed by a
+/// `:` and a URL.
 fn aws_error_type(body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v["__type"].as_str().map(str::to_string))
         .map_or_else(
             || "an unknown error".to_string(),
-            |t| t.rsplit('#').next().unwrap_or_default().to_string(),
+            |t| {
+                let t = t.split(':').next().unwrap_or_default();
+                t.rsplit('#').next().unwrap_or_default().to_string()
+            },
         )
 }
 
@@ -744,6 +748,12 @@ mod tests {
         assert_eq!(
             aws_error_type(r#"{"__type":"com.amazonaws.kms#NotFoundException"}"#),
             "NotFoundException"
+        );
+        assert_eq!(
+            aws_error_type(
+                r#"{"__type":"AccessDeniedException:http://internal.amazon.com/coral/com.amazon.coral.service/"}"#
+            ),
+            "AccessDeniedException"
         );
         assert_eq!(
             aws_error_type("<html>bad gateway</html>"),
