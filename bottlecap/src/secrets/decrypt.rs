@@ -357,11 +357,17 @@ async fn decrypt_aws_kms(
         },
     );
 
-    // An AWS error here (for example `InvalidCiphertextException` when the key was encrypted with
-    // a context) falls through to the second attempt.
+    // `InvalidCiphertextException` means the key may have been encrypted with the function name
+    // as context, so the second attempt adds it. Any other error is returned as is.
     let first_attempt = match request(json_body, headers?, client).await {
         Ok(v) => Some(v),
-        Err(err) if err.is::<AwsApiError>() => None,
+        Err(err)
+            if err
+                .downcast_ref::<AwsApiError>()
+                .is_some_and(|e| e.error_type == "InvalidCiphertextException") =>
+        {
+            None
+        }
         Err(err) => return Err(err),
     };
 
