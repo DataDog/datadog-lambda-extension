@@ -359,7 +359,8 @@ async fn decrypt_aws_kms(
     );
 
     // `InvalidCiphertextException` means the key may have been encrypted with the function name
-    // as context, so the second attempt adds it. Any other error is returned as is.
+    // as context, and `AccessDeniedException` that the key policy may require that context, so
+    // the second attempt adds it. Any other error is returned as is.
     let first_attempt = match request(json_body, headers?, client).await {
         Ok(v) => Some(v),
         Err(err) if should_retry_with_context(err.as_ref()) => None,
@@ -403,8 +404,9 @@ async fn decrypt_aws_kms(
 }
 
 fn should_retry_with_context(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    err.downcast_ref::<AwsApiError>()
-        .is_some_and(|e| e.error_type == "InvalidCiphertextException")
+    err.downcast_ref::<AwsApiError>().is_some_and(|e| {
+        e.error_type == "InvalidCiphertextException" || e.error_type == "AccessDeniedException"
+    })
 }
 
 async fn decrypt_aws_sm(
@@ -808,7 +810,7 @@ mod tests {
         assert!(!should_retry_with_context(
             aws_error("ThrottlingException").as_ref()
         ));
-        assert!(!should_retry_with_context(
+        assert!(should_retry_with_context(
             aws_error("AccessDeniedException").as_ref()
         ));
 
