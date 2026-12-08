@@ -361,13 +361,7 @@ async fn decrypt_aws_kms(
     // as context, so the second attempt adds it. Any other error is returned as is.
     let first_attempt = match request(json_body, headers?, client).await {
         Ok(v) => Some(v),
-        Err(err)
-            if err
-                .downcast_ref::<AwsApiError>()
-                .is_some_and(|e| e.error_type == "InvalidCiphertextException") =>
-        {
-            None
-        }
+        Err(err) if should_retry_with_context(err.as_ref()) => None,
         Err(err) => return Err(err),
     };
 
@@ -398,9 +392,18 @@ async fn decrypt_aws_kms(
             let secret_string = String::from_utf8(BASE64_STANDARD.decode(secret_string_b64)?)?;
             Ok(secret_string)
         } else {
-            Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+            Err(Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the KMS response had no Plaintext",
+            )
+            .into())
         }
     }
+}
+
+fn should_retry_with_context(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.downcast_ref::<AwsApiError>()
+        .is_some_and(|e| e.error_type == "InvalidCiphertextException")
 }
 
 async fn decrypt_aws_sm(
@@ -451,7 +454,11 @@ fn extract_secret_string(v: &Value) -> Result<String, Box<dyn std::error::Error 
         }
         Ok(secret_string.to_string())
     } else {
-        Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+        Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the Secrets Manager response had no SecretString",
+        )
+        .into())
     }
 }
 
@@ -485,7 +492,11 @@ async fn decrypt_aws_ssm(
     {
         return Ok(value.to_string());
     }
-    Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+    Err(Error::new(
+        std::io::ErrorKind::InvalidData,
+        "the SSM response had no Parameter.Value",
+    )
+    .into())
 }
 
 async fn get_aws_credentials(client: &Client) -> Option<AwsCredentials> {
@@ -773,12 +784,43 @@ mod tests {
         // hold the response body) is not passed on.
         let other: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::new(
             std::io::ErrorKind::InvalidData,
-            "response body with the key",
+            "SECRET_SENTINEL",
         ));
         assert!(matches!(
             classify_decrypt_error(other.as_ref()),
-            ApiKeyResolveError::Transient(reason) if !reason.contains("key")
+            ApiKeyResolveError::Transient(reason) if !reason.contains("SECRET_SENTINEL")
         ));
+    }
+
+    #[test]
+    fn test_should_retry_with_context() {
+        let aws_error = |error_type: &str| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(AwsApiError {
+                status: StatusCode::BAD_REQUEST,
+                error_type: error_type.to_string(),
+            })
+        };
+
+        assert!(should_retry_with_context(
+            aws_error("InvalidCiphertextException").as_ref()
+        ));
+        assert!(!should_retry_with_context(
+            aws_error("ThrottlingException").as_ref()
+        ));
+        assert!(!should_retry_with_context(
+            aws_error("AccessDeniedException").as_ref()
+        ));
+
+        let other: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        assert!(!should_retry_with_context(other.as_ref()));
+    }
+
+    #[test]
+    fn test_extract_secret_string_error_has_no_response_body() {
+        let v = serde_json::json!({ "SecretBinary": "SECRET_SENTINEL" });
+        let err = extract_secret_string(&v).expect_err("no SecretString");
+        assert!(!err.to_string().contains("SECRET_SENTINEL"));
     }
 
     #[test]
