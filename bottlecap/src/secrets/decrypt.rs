@@ -123,7 +123,8 @@ fn classify_decrypt_error(
             ApiKeyResolveError::Permanent(aws_err.to_string())
         }
         Some(aws_err) => ApiKeyResolveError::Transient(aws_err.to_string()),
-        // The other errors can carry the response body, which can hold the secret.
+        // Only AWS error responses are known to hold nothing secret, so other errors get a fixed
+        // message.
         None => ApiKeyResolveError::Transient(
             "the request to AWS failed or its response could not be read".to_string(),
         ),
@@ -298,8 +299,8 @@ async fn fetch_additional_endpoints<T: serde::de::DeserializeOwned>(
         return None;
     };
 
-    // Any error is dropped rather than logged, as it carries the Secrets Manager response body,
-    // which can hold secrets.
+    // Any error is dropped rather than logged, to keep anything from the Secrets Manager response
+    // out of the logs.
     let Ok(blob) = result else {
         error!("Failed to fetch secret from {env_var}");
         return None;
@@ -780,8 +781,8 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         )));
 
-        // Errors that are not AWS error responses are transient, and their message (which can
-        // hold the response body) is not passed on.
+        // Errors that are not AWS error responses are transient, and their message is not passed
+        // on.
         let other: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::new(
             std::io::ErrorKind::InvalidData,
             "SECRET_SENTINEL",
