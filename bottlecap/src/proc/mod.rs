@@ -15,9 +15,7 @@ use constants::{
 use regex::Regex;
 use tracing::debug;
 
-// Compiled once on first use rather than on every call. Both patterns capture
-// the soft limit value (the first numeric value after the title) from a
-// process `limits` file.
+// Capture the soft limit (first number after the title) in `/proc/<pid>/limits`.
 static MAX_OPEN_FILES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Max open files\s+(\d+)").expect("valid static regex"));
 static MAX_PROCESSES_RE: LazyLock<Regex> =

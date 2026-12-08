@@ -651,7 +651,9 @@ impl TraceProcessor for ServerlessTraceProcessor {
             // add function tags to all payloads in this TracerPayloadCollection
             let tags = tags_provider.get_function_tags_map();
             for tracer_payload in collection.iter_mut() {
-                tracer_payload.tags.extend(tags.clone());
+                tracer_payload
+                    .tags
+                    .extend(tags.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
         let endpoint = Endpoint {
@@ -1033,7 +1035,7 @@ mod tests {
                 tags: HashMap::new(),
                 dropped_trace: false,
             }],
-            tags: tags_provider.get_function_tags_map(),
+            tags: tags_provider.get_function_tags_map().clone(),
             env: "test-env".to_string(),
             hostname: String::new(),
             app_version: String::new(),
