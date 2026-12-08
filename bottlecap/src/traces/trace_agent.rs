@@ -5,6 +5,7 @@ use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::{any, post},
 };
@@ -97,6 +98,17 @@ pub const TRACE_REQUEST_BODY_LIMIT: usize = 50 * 1024 * 1024;
 pub const DEFAULT_REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// Tracers send EVP batches of about 5 MiB at most; the Agent's EVP proxy accepts 10 MiB.
 const EVP_PROXY_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+/// Headers the EVP proxy forwards, the same list as the Datadog Agent's EVP proxy.
+/// Any other header a client sends is dropped.
+const EVP_PROXY_ALLOWED_HEADERS: [&str; 7] = [
+    "Content-Type",
+    "Accept-Encoding",
+    "Content-Encoding",
+    "User-Agent",
+    "DD-CI-PROVIDER-NAME",
+    "DD-EVP-ORIGIN",
+    "DD-EVP-ORIGIN-VERSION",
+];
 pub const MAX_CONTENT_LENGTH: usize = 50 * 1024 * 1024;
 const LAMBDA_LOAD_SPAN: &str = "aws.lambda.load";
 
@@ -522,6 +534,8 @@ impl TraceAgent {
                 post(Self::ffe_flag_evaluation_proxy),
             )
             .route(FFE_EXPOSURES_ENDPOINT_PATH, post(Self::ffe_exposures_proxy))
+            // Inside the body limit, so that layer still sees `Content-Length`.
+            .layer(middleware::map_request(keep_evp_allowed_headers))
             .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
@@ -752,9 +766,9 @@ impl TraceAgent {
         let response_json = json!(
             {
                 "endpoints": endpoints,
-                // The proxy flusher keeps these two headers. Agentless flag discovery needs
-                // both listed before it uses the local route.
-                "evp_proxy_allowed_headers": ["DD-EVP-ORIGIN", "DD-EVP-ORIGIN-VERSION"],
+                // Agentless flag discovery needs both origin headers listed before it
+                // uses the local route.
+                "evp_proxy_allowed_headers": EVP_PROXY_ALLOWED_HEADERS,
                 "client_drop_p0s": false,
             }
         );
@@ -1036,6 +1050,21 @@ impl TraceAgent {
     pub fn ingest_barrier(&self) -> IngestBarrier {
         self.ingest_barrier.clone()
     }
+}
+
+/// Drops every header not in [`EVP_PROXY_ALLOWED_HEADERS`].
+async fn keep_evp_allowed_headers(mut request: Request) -> Request {
+    let headers = request.headers_mut();
+    *headers = headers
+        .iter()
+        .filter(|(name, _)| {
+            EVP_PROXY_ALLOWED_HEADERS
+                .iter()
+                .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    request
 }
 
 fn handle_reparenting(reparenting_info: &mut VecDeque<ReparentingInfo>, span: &mut pb::Span) {
@@ -1549,6 +1578,50 @@ mod tests {
                 assert_eq!(response.status(), expected, "{path} with {size} bytes");
                 let queued = agent.proxy_aggregator.lock().await.get_batch().len();
                 assert_eq!(queued, usize::from(expected == StatusCode::OK), "{path}");
+            }
+        }
+    }
+
+    /// EVP routes queue only the Agent's allowed headers, so credentials or other
+    /// headers a client sends never reach the intake.
+    #[tokio::test]
+    async fn evp_proxy_routes_forward_only_allowed_headers() {
+        for path in [
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+        ] {
+            let agent = build_test_agent();
+            let router = agent.make_router().expect("make_router");
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Content-Type", "application/json")
+                        .header("Content-Encoding", "gzip")
+                        .header("DD-EVP-ORIGIN", "dd-trace-py")
+                        .header("DD-EVP-ORIGIN-VERSION", "4.17.0")
+                        .header("Authorization", "Bearer secret")
+                        .header("Cookie", "session=secret")
+                        .header("X-Custom", "value")
+                        .body(Body::from("{}"))
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+
+            let batch = agent.proxy_aggregator.lock().await.get_batch();
+            let headers = &batch[0].headers;
+            assert_eq!(headers["content-type"], "application/json", "{path}");
+            assert_eq!(headers["content-encoding"], "gzip", "{path}");
+            assert_eq!(headers["dd-evp-origin"], "dd-trace-py", "{path}");
+            assert_eq!(headers["dd-evp-origin-version"], "4.17.0", "{path}");
+            for dropped in ["authorization", "cookie", "x-custom"] {
+                assert!(!headers.contains_key(dropped), "{path} kept {dropped}");
             }
         }
     }
