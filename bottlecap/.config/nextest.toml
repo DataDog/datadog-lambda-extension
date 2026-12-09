@@ -19,3 +19,8 @@ test-group = "fixed-ports"
 # A debug build of the extension, a blocking flush and a shutdown deadline add
 # up; the longest test (a storm with a memory window) stays under this.
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# A unit test that holds 8999 itself.
+[[profile.default.overrides]]
+filter = 'test(/telemetry_setup_tests::/)'
+test-group = "fixed-ports"
