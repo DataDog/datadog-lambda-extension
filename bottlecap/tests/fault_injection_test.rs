@@ -311,3 +311,140 @@ async fn backend_owned_stats_rescues_errored_sampled_out_trace() {
         s.intake.summary()
     );
 }
+
+/// A log line over the 1 MiB cap, whole or rebuilt from the pieces Lambda cuts it into, is
+/// sent truncated with the Agent's marker, and the logs after it still reach the intake.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn oversized_log_is_truncated_and_later_logs_flow() {
+    use fixtures::telemetry;
+    const BIG: usize = 3_500_000; // under the listener's 4 MiB body limit
+    const CAP: usize = 1_024 * 1_024;
+    const MARKER: &str = "...TRUNCATED...";
+
+    // A debug build rebuilds and serializes the big records slowly under load.
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().spawn();
+    let deadline = s
+        .invoke("req-1", secs(30), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+
+    // A whole text line, then a JSON record in 256 KiB pieces followed by a normal line.
+    let whole = telemetry::event(10, "function", &format!("\"{}\"", "t".repeat(BIG)));
+    let mut split =
+        telemetry::record_pieces(&format!("{{\"k\":\"{}\"}}", "j".repeat(BIG)), 256 << 10);
+    split.push(telemetry::event(20, "function", "\"after the big logs\""));
+    for body in [telemetry::batch(&[whole]), telemetry::batch(&split)] {
+        s.api
+            .send_telemetry_raw(body, STARTUP_BUDGET)
+            .await
+            .unwrap();
+    }
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    let released = s.api.wait_for_next_calls(2, deadline).await;
+    let has_after = |r: &IntakeRequest| {
+        r.path.contains(LOGS_PATH)
+            && r.api_key() == Some(TEST_API_KEY)
+            && r.body_text().unwrap().contains("after the big logs")
+    };
+    let arrived = s.intake.wait_for(1, has_after, deadline).await;
+
+    let messages: Vec<String> = s
+        .intake
+        .requests_to(LOGS_PATH)
+        .iter()
+        .filter(|r| r.api_key() == Some(TEST_API_KEY))
+        .flat_map(|r| {
+            let logs: Vec<serde_json::Value> =
+                serde_json::from_str(&r.body_text().unwrap()).unwrap();
+            logs.into_iter()
+                .map(|l| l["message"]["message"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    s.shutdown_cleanly(&mut bc).await;
+
+    assert!(
+        released,
+        "the oversized logs held /next. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        arrived,
+        "the log after the oversized ones never reached the intake. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+    let truncated: Vec<&String> = messages.iter().filter(|m| m.ends_with(MARKER)).collect();
+    assert_eq!(
+        truncated.len(),
+        2,
+        "want the text and the stitched JSON log truncated"
+    );
+    assert!(
+        truncated.iter().all(|m| m.len() == CAP),
+        "a truncated log is not 1 MiB"
+    );
+    assert!(truncated[0].starts_with("ttt") && truncated[1].starts_with("{\"k\":\"jjj"));
+    assert!(
+        messages.iter().all(|m| m.len() <= CAP),
+        "a log over 1 MiB reached the intake"
+    );
+}
+
+/// A JSON record under the listener's 4 MiB body limit grows when its message is escaped again
+/// into the intake log. A 3.5 MB record of escaped quotes serializes to about 7 MB, past the
+/// 5 MiB payload limit. Before the cap it stayed at the head of the logs queue, and no later
+/// log was ever sent.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn log_escaped_past_the_payload_limit_does_not_block_later_logs() {
+    use fixtures::telemetry;
+
+    // A debug build rebuilds and serializes the big records slowly under load.
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().spawn();
+    let deadline = s
+        .invoke("req-1", secs(30), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+
+    // `{"k":"\"\"..."}`: each `\"` in the record is `\\\"` in the intake log, twice its size.
+    let record = format!("{{\"k\":\"{}\"}}", "\\\"".repeat(1_750_000));
+    let mut events = telemetry::record_pieces(&record, 256 << 10);
+    events.push(telemetry::event(20, "function", "\"after the big log\""));
+    s.api
+        .send_telemetry_raw(telemetry::batch(&events), STARTUP_BUDGET)
+        .await
+        .unwrap_or_else(|e| panic!("{e}. {}", bc.log_tail(40)));
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    let released = s.api.wait_for_next_calls(2, deadline).await;
+    let arrived = s
+        .intake
+        .wait_for(
+            1,
+            |r| {
+                r.path.contains(LOGS_PATH)
+                    && r.api_key() == Some(TEST_API_KEY)
+                    && r.body_text().unwrap().contains("after the big log")
+            },
+            deadline,
+        )
+        .await;
+    s.shutdown_cleanly(&mut bc).await;
+
+    assert!(
+        released,
+        "the oversized log held /next. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        arrived,
+        "the log after the oversized one never reached the intake. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+}

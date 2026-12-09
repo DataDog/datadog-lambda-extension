@@ -14,6 +14,7 @@ use crate::extension::telemetry::events::{Status, TelemetryEvent, TelemetryRecor
 use crate::lifecycle::invocation::context::Context as InvocationContext;
 use crate::logger;
 use crate::logs::aggregator_service::AggregatorHandle;
+use crate::logs::constants;
 use crate::logs::processor::{Processor, Rule};
 use crate::tags::provider;
 
@@ -63,6 +64,8 @@ pub struct LambdaProcessor {
     durable_context_order: VecDeque<String>,
     // Max number of request ID keys in held_logs. 0 disables holding entirely.
     lambda_durable_function_log_buffer_size: usize,
+    // Logs truncated since the last report to the aggregator
+    truncated_logs: usize,
 }
 
 // Matches `lifecycle::invocation::ContextBuffer` default capacity: sized to absorb async
@@ -162,6 +165,7 @@ impl LambdaProcessor {
             durable_context_map: HashMap::with_capacity(DURABLE_CONTEXT_MAP_CAPACITY),
             durable_context_order: VecDeque::with_capacity(DURABLE_CONTEXT_MAP_CAPACITY),
             lambda_durable_function_log_buffer_size,
+            truncated_logs: 0,
         }
     }
 
@@ -701,6 +705,9 @@ impl LambdaProcessor {
 
     /// Processes a log, applies filtering rules, serializes it, and queues it for aggregation
     fn process_and_queue_log(&mut self, mut log: IntakeLog) {
+        if truncate_message(&mut log.message.message) {
+            self.truncated_logs += 1;
+        }
         let should_send_log = self.logs_enabled
             && LambdaProcessor::apply_rules(&self.rules, &mut log.message.message);
         if should_send_log {
@@ -875,7 +882,26 @@ impl LambdaProcessor {
         {
             debug!("Failed to send logs to aggregator: {}", e);
         }
+        if self.truncated_logs > 0
+            && let Err(e) =
+                aggregator_handle.count_truncated(std::mem::take(&mut self.truncated_logs))
+        {
+            debug!("Failed to send truncated log count to aggregator: {}", e);
+        }
     }
+}
+
+/// Caps `message` at `MAX_LOG_SIZE_BYTES`, ending it with `TRUNCATED_FLAG` like the Datadog
+/// Agent does. A longer log could not fit in a payload and would block the queue.
+fn truncate_message(message: &mut String) -> bool {
+    if message.len() <= constants::MAX_LOG_SIZE_BYTES {
+        return false;
+    }
+    let end = message
+        .floor_char_boundary(constants::MAX_LOG_SIZE_BYTES - constants::TRUNCATED_FLAG.len());
+    message.truncate(end);
+    message.push_str(constants::TRUNCATED_FLAG);
+    true
 }
 
 #[cfg(test)]
@@ -2913,5 +2939,54 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_truncate_message() {
+        let mut short = "a".repeat(constants::MAX_LOG_SIZE_BYTES);
+        assert!(!truncate_message(&mut short));
+        assert_eq!(short.len(), constants::MAX_LOG_SIZE_BYTES);
+
+        // A multi-byte character across the cut is not split.
+        let mut long = "é".repeat(constants::MAX_LOG_SIZE_BYTES);
+        assert!(truncate_message(&mut long));
+        assert!(long.len() <= constants::MAX_LOG_SIZE_BYTES);
+        assert!(long.ends_with(constants::TRUNCATED_FLAG));
+        assert!(
+            long.trim_end_matches(constants::TRUNCATED_FLAG)
+                .chars()
+                .all(|c| c == 'é')
+        );
+    }
+
+    #[tokio::test]
+    async fn test_process_truncates_oversized_log() {
+        let mut processor = make_processor_for_durable_arn_tests();
+        processor.is_durable_function = Some(false);
+        processor.invocation_context.request_id = "req-abc".to_string();
+        let (aggregator_service, aggregator_handle) = AggregatorService::default();
+        tokio::spawn(async move { aggregator_service.run().await });
+
+        for message in ["a".repeat(6 * 1_024 * 1_024), "after".to_string()] {
+            let event = TelemetryEvent {
+                time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+                record: TelemetryRecord::Function(Value::String(message)),
+            };
+            processor.process(event, &aggregator_handle).await;
+        }
+        // The count was handed to the aggregator.
+        assert_eq!(processor.truncated_logs, 0);
+
+        let batches = aggregator_handle.get_batches().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        let logs: Vec<Value> = serde_json::from_slice(&batches[0]).unwrap();
+        let messages: Vec<&str> = logs
+            .iter()
+            .map(|log| log["message"]["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].len(), constants::MAX_LOG_SIZE_BYTES);
+        assert!(messages[0].ends_with(constants::TRUNCATED_FLAG));
+        assert_eq!(messages[1], "after");
     }
 }
