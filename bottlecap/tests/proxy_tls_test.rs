@@ -75,6 +75,7 @@ async fn tls_front(intake: SocketAddr) -> (u16, Arc<Mutex<Vec<String>>>) {
     #[cfg(feature = "fips")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     #[cfg(not(feature = "fips"))]
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = rustls_pemfile::certs(&mut BufReader::new(SERVER_CERT_PEM.as_bytes()))
         .collect::<Result<Vec<_>, _>>()

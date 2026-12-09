@@ -3657,10 +3657,7 @@ mod tests {
         use crate::tags::lambda::tags::COMPUTE_STATS_KEY;
         use libdd_trace_utils::tracer_payload::TracerPayloadCollection;
 
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
 
         // (compute_on_extension, client_computed_stats) -> expected meta value on aws.lambda span
         let cases = [
