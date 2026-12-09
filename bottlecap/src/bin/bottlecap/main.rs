@@ -109,8 +109,44 @@ fn resolve_dsm_service(
         .unwrap_or_else(|| "aws.lambda".to_string())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpikeConn;
+
+impl rc_x509_client::host_runtime::Connection for SpikeConn {
+    type Incoming = futures::stream::Pending<
+        Result<
+            rc_x509_client::codec::ServerToClient,
+            rc_x509_client::codec::DecodingError,
+        >,
+    >;
+
+    async fn send(
+        &mut self,
+        _payload: rc_x509_client::codec::ClientToServer,
+    ) -> Result<(), rc_x509_client::host_runtime::ConnectionErr> {
+        Ok(())
+    }
+
+    fn take_recv_stream(&mut self) -> Option<Self::Incoming> {
+        Some(futures::stream::pending())
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if env::var("DD_RC_V2_SPIKE").is_ok() {
+        use rc_x509_client::entrypoint::LibraryEntrypoint;
+        let rc = rc_x509_client::entrypoint::Main::new(rc_x509_client::AppInfo::new(
+            "bottlecap",
+            "0.1.0",
+        ));
+        let (shutdown, _ctl) = rc_x509_client::ShutdownSignal::new();
+        let events = futures::stream::pending::<
+            rc_x509_client::connection::ConnectionUpdate<SpikeConn>,
+        >();
+        rc.entrypoint(shutdown, events).await;
+        return Ok(());
+    }
     let mut cold_start_durations = ColdStartDurations::new(Instant::now());
     init_ustr();
     enable_logging_subsystem();

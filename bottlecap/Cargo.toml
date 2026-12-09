@@ -58,7 +58,7 @@ rustls = { version = ">=0.23.18, <0.23.45", default-features = false }
 # AWS-LC-FIPS 4.x, pending FIPS 140-3 certification. Lift this bound only
 # after 4.x certification is verified. See deny.toml and
 # DataDog/serverless-components#173.
-aws-lc-rs = { version = ">=1, <1.18", default-features = false, optional = true }
+aws-lc-rs = { version = ">=1", default-features = false, optional = true }
 # Transitive via rustls. Pinned to >=0.103.13 so cargo deny passes (RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104).
 rustls-webpki = { version = "0.103.13", default-features = false }
 rustls-pemfile = { version = "2.0", default-features = false, features = ["std"] }
@@ -69,7 +69,7 @@ prost = { version = "0.14", default-features = false }
 tonic = { version = "0.14", features = ["transport", "codegen", "server", "channel", "router"], default-features = false }
 tonic-types = { version = "0.14", default-features = false }
 zstd = { version = "0.14.3", default-features = false }
-futures = { version = "0.3.31", default-features = false, features = ["executor"] }
+futures = { version = "0.3.31", default-features = false, features = ["executor", "std"] }
 serde_html_form = { version = "0.2", default-features = false }
 opentelemetry-proto = { version = "0.32.0", features = ["trace", "with-serde", "gen-tonic"] }
 opentelemetry-semantic-conventions = { version = "0.30", features = ["semconv_experimental"] }
@@ -113,6 +113,7 @@ datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-comp
 libddwaf = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["serde"] }
 # Enables the crypto provider libddwaf-sys needs to download prebuilt WAF binaries.
 libddwaf-sys = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["aws-lc-rs"] }
+rc-x509-client = { git = "https://github.com/DataDog/libdd-rc", rev = "dafaa233f78bcabb3d1329f81c818ac15ab92890", default-features = false, features = ["non-fips"] }
 
 [dev-dependencies]
 figment = { version = "0.10", default-features = false, features = ["yaml", "env", "test"] }
@@ -206,3 +207,6 @@ test-mode = ["tokio/signal"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }
+
+[patch."https://github.com/DataDog/serverless-components"]
+datadog-fips = { path = "/Users/lucas.pimentel/source/datadog/serverless-components--lpimentel-rc-v2-spike/crates/datadog-fips" }
