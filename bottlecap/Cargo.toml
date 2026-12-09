@@ -105,15 +105,15 @@ libdd-trace-normalization = "4.3.1"
 libdd-trace-obfuscation = { version = "12.0.0", default-features = false }
 libdd-trace-stats = { version = "13.0.0", default-features = false }
 datadog-opentelemetry = { version = "0.6.0", default-features = false, features = ["_unstable_propagation"] }
-dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
-datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
-datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
-datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
-datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", default-features = false }
+dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
+datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
+datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
+datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
+datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
 # Shared mock APM intake crate from serverless-components, linked only by the
 # standalone mock-intake binary behind the `mock-intake` feature. The APM /
 # DSM integration tests consume it as an ungated dev-dependency below.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a", optional = true }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", optional = true }
 libddwaf = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["serde"] }
 # Enables the crypto provider libddwaf-sys needs to download prebuilt WAF binaries.
 libddwaf-sys = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["aws-lc-rs"] }
@@ -129,7 +129,7 @@ tempfile = "3.20"
 protobuf = { version = "3.7", default-features = false }
 # Shared mock APM intake for the APM / DSM integration tests. Ungated so the
 # tests run in every feature set.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "f93d4a86ee85e7d49f8b968e3b747c359c60325a" }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f" }
 
 [build-dependencies]
 # No external dependencies needed for the build script
