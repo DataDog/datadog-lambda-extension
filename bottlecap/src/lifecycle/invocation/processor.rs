@@ -787,8 +787,11 @@ impl Processor {
         // not on flush. A flush can happen while an invocation is still active.
         self.dsm_processed_request_ids.remove(request_id);
         // Without universal instrumentation, nothing else removes the invocation from the
-        // FIFO pairing queues.
-        self.context_buffer.remove_unpaired_request_id(request_id);
+        // FIFO pairing queues. With it, a late end-invocation must still find its request ID
+        // there, or it would pair with the next invocation.
+        if !self.tracer_detected {
+            self.context_buffer.remove_unpaired_request_id(request_id);
+        }
         // Prune the corresponding reparenting entry so that update_reparenting does not
         // warn about a missing context for already-completed invocations.
         self.context_buffer
@@ -3489,6 +3492,45 @@ mod tests {
                 .pair_universal_instrumentation_end_event(&headers, &payload)
                 .is_none(),
             "a released invocation is still waiting for end-invocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_end_invocation_does_not_pair_with_next_invocation() {
+        let mut p = setup();
+        let config = Arc::clone(&p.config);
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let request_id = String::from("req-late-end");
+
+        p.on_invoke_event(request_id.clone());
+        p.on_universal_instrumentation_start(HashMap::new(), json!({}), None);
+        // `platform.runtimeDone` and `platform.report` arrive before end-invocation.
+        p.on_platform_runtime_done(
+            &request_id,
+            RuntimeDoneMetrics {
+                duration_ms: 100.0,
+                produced_bytes: None,
+            },
+            Status::Success,
+            None,
+            tags_provider,
+            make_trace_sender(config),
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+        p.release_invocation_context(&request_id);
+
+        p.on_universal_instrumentation_end(HashMap::new(), json!({}), None);
+
+        assert!(
+            p.context_buffer
+                .pair_platform_runtime_done_event("req-next")
+                .is_none(),
+            "the late end-invocation is waiting for the next invocation"
         );
     }
 
