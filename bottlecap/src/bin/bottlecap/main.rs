@@ -481,8 +481,7 @@ async fn extension_loop_active(
         &invocation_processor_handle,
         appsec_processor.as_ref(),
         Arc::clone(&propagator),
-    )
-    .await;
+    );
 
     let lifecycle_listener =
         LifecycleListener::new(invocation_processor_handle.clone(), Arc::clone(&propagator));
@@ -1370,18 +1369,21 @@ async fn setup_telemetry_client(
     let listener = TelemetryListener::new(EXTENSION_HOST_IP, TELEMETRY_PORT, logs_tx);
 
     let cancel_token = listener.cancel_token();
-    let port = listener
-        .start()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to start telemetry listener: {e:?}"))?;
-    // Drop the listener, so its `logs_tx` doesn't keep the logs agent's channel open
-    drop(listener);
+    match listener.start() {
+        Ok(()) => {
+            // Drop the listener, so its `logs_tx` doesn't keep the logs agent's channel open
+            drop(listener);
+        }
+        Err(e) => {
+            error!("Error starting telemetry listener: {e:?}");
+        }
+    }
 
     telemetry::subscribe(
         client,
         runtime_api,
         extension_id,
-        port,
+        TELEMETRY_PORT,
         logs_enabled,
         managed_instance_mode,
     )
@@ -1425,7 +1427,7 @@ fn start_otlp_agent(
     Some(cancel_token)
 }
 
-async fn start_api_runtime_proxy(
+fn start_api_runtime_proxy(
     config: &Arc<Config>,
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: &InvocationProcessorHandle,
@@ -1445,14 +1447,6 @@ async fn start_api_runtime_proxy(
         propagator,
         config.ext.dsm_consume_enabled,
     )
-    .await
-    .inspect_err(|e| {
-        error!(
-            "PROXY | Failed to start the API runtime proxy, running without it: {e}. \
-            The runtime still targets 127.0.0.1:9000 (AWS_LAMBDA_RUNTIME_API set by \
-            /opt/datadog_wrapper), so its Runtime API calls can fail"
-        );
-    })
     .ok()
 }
 
@@ -1586,50 +1580,5 @@ mod metrics_intake_url_tests {
             prefix(&config).as_deref(),
             Some("https://custom.example.com")
         );
-    }
-}
-
-#[cfg(test)]
-mod telemetry_setup_tests {
-    use crate::setup_telemetry_client;
-    use bottlecap::extension::telemetry::TELEMETRY_PORT;
-    use httpmock::prelude::*;
-
-    #[tokio::test]
-    #[serial_test::serial(bottlecap_ports)]
-    async fn subscribes_with_fallback_port_when_telemetry_port_is_taken() {
-        // Hold the port. If another process holds it already, it is taken all the same.
-        let _held = std::net::TcpListener::bind(("0.0.0.0", TELEMETRY_PORT));
-        let server = MockServer::start_async().await;
-        let default_port = server
-            .mock_async(|when, then| {
-                when.method(PUT)
-                    .path("/2022-07-01/telemetry")
-                    .body_contains(format!("sandbox:{TELEMETRY_PORT}/"));
-                then.status(500);
-            })
-            .await;
-        let fallback_port = server
-            .mock_async(|when, then| {
-                when.method(PUT).path("/2022-07-01/telemetry");
-                then.status(200);
-            })
-            .await;
-        let (logs_tx, _logs_rx) = tokio::sync::mpsc::channel(1);
-
-        let cancel_token = setup_telemetry_client(
-            &reqwest::Client::new(),
-            "extension-id",
-            &server.address().to_string(),
-            logs_tx,
-            true,
-            false,
-        )
-        .await
-        .expect("setup should fall back, not fail");
-
-        default_port.assert_hits_async(0).await;
-        fallback_port.assert_hits_async(1).await;
-        cancel_token.cancel();
     }
 }
