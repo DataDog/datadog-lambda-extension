@@ -71,7 +71,7 @@ skip = [
 ]
 skip-tree = []
 deny = [
-    { crate = "aws-lc-fips-sys:>=0.15", reason = "expected to bundle uncertified AWS-LC-FIPS 5" },
+    { crate = "aws-lc-fips-sys:>=0.15", reason = "blocks uncertified AWS-LC-FIPS 5.x (mirrors Cargo.toml aws-lc-rs <1.20 bound; CMVP #5595/#5596 cover 4.x only)" },
 ]
 
 [sources]

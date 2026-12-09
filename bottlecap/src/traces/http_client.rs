@@ -220,8 +220,8 @@ pub(crate) fn ensure_crypto_provider_initialized() {
         // `fips` feature so we never pull both crypto backends into the binary.
         #[cfg(all(unix, feature = "fips"))]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
-        #[cfg(all(unix, not(feature = "fips")))]
         // ring is deprecated in rustls 0.23.48 (no post-quantum), but is the intended non-FIPS provider.
+        #[cfg(all(unix, not(feature = "fips")))]
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
 
