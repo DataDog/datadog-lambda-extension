@@ -1,6 +1,8 @@
 //! `FlushingService` for coordinating flush operations across multiple flusher types.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error};
 
@@ -15,6 +17,57 @@ use crate::traces::{
     proxy_flusher::Flusher as ProxyFlusher, stats_flusher::StatsFlusher,
     trace_flusher::TraceFlusher,
 };
+
+/// Time kept free before the deadline so the extension can still call `/next`.
+const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
+/// Upper bound for one blocking flush, so an unreachable intake cannot hold
+/// the Invoke phase for the flushers' full retry time.
+const MAX_FLUSH_BUDGET: Duration = Duration::from_secs(5);
+/// A flush with less time than this is skipped.
+const MIN_FLUSH_BUDGET: Duration = Duration::from_millis(100);
+
+/// Time a blocking flush may take when `deadline_ms` (Unix epoch ms, from the
+/// Extensions API) is the event's deadline and `now_ms` is the current time.
+/// Returns `None` when too little time is left to flush.
+#[must_use]
+fn flush_budget(deadline_ms: u64, now_ms: u64) -> Option<Duration> {
+    let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
+    let budget = remaining
+        .saturating_sub(DEADLINE_MARGIN)
+        .min(MAX_FLUSH_BUDGET);
+    (budget >= MIN_FLUSH_BUDGET).then_some(budget)
+}
+
+/// [`flush_budget`] for now. No deadline means no limit.
+fn budget_until(deadline_ms: Option<u64>) -> Option<Duration> {
+    let Some(deadline_ms) = deadline_ms else {
+        return Some(Duration::MAX);
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    flush_budget(deadline_ms, now_ms)
+}
+
+/// Runs `flush` within the time left before `deadline_ms`. A skipped flush
+/// leaves its data where it is and returns `false`. A flush that runs out of
+/// time drops the payloads it holds and returns `true`.
+async fn within_deadline(
+    deadline_ms: Option<u64>,
+    what: &str,
+    flush: impl Future<Output = bool>,
+) -> bool {
+    let Some(budget) = budget_until(deadline_ms) else {
+        debug!("FLUSHING_SERVICE | Skipping {what}, the deadline is too close");
+        return false;
+    };
+    tokio::time::timeout(budget, flush)
+        .await
+        .unwrap_or_else(|_| {
+            error!("FLUSHING_SERVICE | {what} did not finish in {budget:?}, dropping its payloads");
+            true
+        })
+}
 
 /// Service for coordinating flush operations across all flusher types.
 ///
@@ -156,8 +209,14 @@ impl FlushingService {
     /// # Returns
     ///
     /// Returns `true` if any flush operation encountered an error.
+    ///
+    /// Waits no longer than the budget before `deadline_ms`: at most 5 s, ending 500 ms before it.
+    pub async fn await_handles(&mut self, deadline_ms: Option<u64>) -> bool {
+        within_deadline(deadline_ms, "redrive", self.await_handles_inner()).await
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub async fn await_handles(&mut self) -> bool {
+    async fn await_handles_inner(&mut self) -> bool {
         let mut joinset = tokio::task::JoinSet::new();
         let mut flush_error = false;
 
@@ -304,8 +363,15 @@ impl FlushingService {
     ///
     /// Returns `true` when at least one flusher finished with payloads it could
     /// not deliver. See [`flush_blocking_inner`](Self::flush_blocking_inner).
-    pub async fn flush_blocking(&self) -> bool {
-        self.flush_blocking_inner(false).await
+    ///
+    /// Takes no longer than the budget before `deadline_ms`: at most 5 s, ending 500 ms before it.
+    pub async fn flush_blocking(&self, deadline_ms: Option<u64>) -> bool {
+        within_deadline(
+            deadline_ms,
+            "flush",
+            Box::pin(self.flush_blocking_inner(false)),
+        )
+        .await
     }
 
     /// Performs a final blocking flush of all telemetry data before shutdown.
@@ -318,8 +384,15 @@ impl FlushingService {
     ///
     /// Returns `true` when at least one flusher finished with payloads it could
     /// not deliver. See [`flush_blocking_inner`](Self::flush_blocking_inner).
-    pub async fn flush_blocking_final(&self) -> bool {
-        self.flush_blocking_inner(true).await
+    ///
+    /// Takes no longer than the budget before `deadline_ms`: at most 5 s, ending 500 ms before it.
+    pub async fn flush_blocking_final(&self, deadline_ms: Option<u64>) -> bool {
+        within_deadline(
+            deadline_ms,
+            "final flush",
+            Box::pin(self.flush_blocking_inner(true)),
+        )
+        .await
     }
 
     /// Internal implementation for blocking flush operations.
@@ -411,5 +484,76 @@ impl std::fmt::Debug for FlushingService {
         f.debug_struct("FlushingService")
             .field("handles", &self.handles)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::flushing::service::{
+        MAX_FLUSH_BUDGET, MIN_FLUSH_BUDGET, flush_budget, within_deadline,
+    };
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn now_ms() -> u64 {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_millis(),
+        )
+        .expect("fits in u64")
+    }
+
+    #[test]
+    fn budget_keeps_margin_before_deadline() {
+        assert_eq!(
+            flush_budget(NOW + 2_000, NOW),
+            Some(Duration::from_millis(1_500))
+        );
+    }
+
+    #[test]
+    fn budget_is_capped() {
+        assert_eq!(flush_budget(NOW + 900_000, NOW), Some(MAX_FLUSH_BUDGET));
+    }
+
+    #[test]
+    fn budget_skips_when_deadline_is_close_or_past() {
+        assert_eq!(flush_budget(NOW + 50, NOW), None);
+        assert_eq!(flush_budget(NOW + 500, NOW), None);
+        assert_eq!(flush_budget(NOW, NOW), None);
+        assert_eq!(flush_budget(NOW - 1_000, NOW), None);
+        assert_eq!(flush_budget(NOW + 600, NOW), Some(MIN_FLUSH_BUDGET));
+        assert_eq!(flush_budget(NOW + 599, NOW), None);
+    }
+
+    #[tokio::test]
+    async fn flush_that_never_finishes_ends_within_budget() {
+        let start = Instant::now();
+        let dropped = within_deadline(
+            Some(now_ms() + 1_000),
+            "flush",
+            std::future::pending::<bool>(),
+        )
+        .await;
+        assert!(dropped);
+        assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[tokio::test]
+    async fn skipped_flush_is_not_polled() {
+        let dropped = within_deadline(Some(now_ms() + 100), "flush", async {
+            panic!("a skipped flush must not run")
+        })
+        .await;
+        assert!(!dropped);
+    }
+
+    #[tokio::test]
+    async fn no_deadline_means_no_limit() {
+        assert!(within_deadline(None, "flush", async { true }).await);
+        assert!(!within_deadline(None, "flush", async { false }).await);
     }
 }

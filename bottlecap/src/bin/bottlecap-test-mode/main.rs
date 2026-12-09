@@ -343,9 +343,9 @@ async fn drain_and_flush(
     }
     // Flush regardless: whatever did reach the aggregators should still go out.
     let undelivered = if is_final {
-        flushing_service.flush_blocking_final().await
+        flushing_service.flush_blocking_final(None).await
     } else {
-        flushing_service.flush_blocking().await
+        flushing_service.flush_blocking(None).await
     };
     barrier_failed || undelivered
 }

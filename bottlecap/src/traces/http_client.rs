@@ -41,6 +41,9 @@ type InnerClient = GenericHttpClient<
 /// This wrapper clears the "proxied" flag for `https` destinations. That is only correct
 /// while the proxy uses `Intercept::Https`, under which every `https` destination is
 /// tunnelled. Plain `http` destinations are unchanged.
+///
+/// It also bounds each connect, TLS and CONNECT included, by
+/// [`CONNECT_TIMEOUT`](crate::http::CONNECT_TIMEOUT).
 #[derive(Clone, Debug)]
 struct TunnelConnector<C> {
     inner: C,
@@ -49,6 +52,7 @@ struct TunnelConnector<C> {
 impl<C> tower_service::Service<http::Uri> for TunnelConnector<C>
 where
     C: tower_service::Service<http::Uri>,
+    C::Error: From<std::io::Error>,
     C::Future: Send + 'static,
 {
     type Response = TunnelStream<C::Response>;
@@ -68,8 +72,9 @@ where
         let tunnelled = dst.scheme() == Some(&http::uri::Scheme::HTTPS);
         let connecting = self.inner.call(dst);
         Box::pin(async move {
-            connecting
+            tokio::time::timeout(crate::http::CONNECT_TIMEOUT, connecting)
                 .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
                 .map(|inner| TunnelStream { inner, tunnelled })
         })
     }

@@ -229,6 +229,40 @@ async fn intake_closing_mid_body_does_not_hold_next() {
     assert!(exit.is_some_and(|e| e.success()), "exit {exit:?}");
 }
 
+/// An intake that accepts connections and never answers, as in a VPC with no
+/// NAT, must not hold `/next` for the flushers' full retry time, nor the
+/// process past the SHUTDOWN deadline. The INVOKE deadline is far from the
+/// SHUTDOWN one, so the final flush passes only if it uses the SHUTDOWN's.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn blackhole_intake_flushes_are_bounded_by_the_deadline() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().spawn();
+    s.invoke("req-1", secs(60), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+
+    s.intake.set_mode(FaultMode::Blackhole);
+    // The flush budget is at most 5 s. Without it a flush waits for every try.
+    let started = Instant::now();
+    let released = end_invocation_and_wait(&s, "req-1", true, 2, started + secs(7)).await;
+    assert!(
+        released,
+        "a blackhole intake held /next past the flush budget. {}",
+        bc.log_tail(40)
+    );
+
+    // Give the final flush a log to send.
+    s.api
+        .send_telemetry(&[function_log("log before shutdown")], STARTUP_BUDGET)
+        .await
+        .unwrap();
+    // `shutdown` asserts the process is gone by the SHUTDOWN deadline (2 s).
+    let exit = s.shutdown(&mut bc).await;
+    bc.assert_no_panic();
+    assert!(exit.is_some_and(|e| e.success()), "exit {exit:?}");
+}
+
 /// An errored priority-0 trace is marked for backend retention even when the
 /// backend owns stats, without changing its sampling priority.
 #[tokio::test(flavor = "multi_thread")]
