@@ -310,17 +310,29 @@ pub fn create_client(
     )
 }
 
-/// [`create_client`], but a bad proxy or certificate falls back to a client without them,
-/// so a config error costs one error log instead of the trace pipeline.
+/// [`create_client`], but a bad certificate falls back to a client without it, and a bad
+/// proxy to a client without the proxy, so a config error costs an error log instead of the
+/// trace pipeline. A valid proxy is kept when only the certificate is bad.
 pub fn create_client_or_fallback(
     proxy_https: Option<&String>,
     tls_cert_file: Option<&String>,
     skip_ssl_validation: bool,
 ) -> Result<HttpClient, Box<dyn Error>> {
-    create_client(proxy_https, tls_cert_file, skip_ssl_validation).or_else(|e| {
-        error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no proxy and no custom certificate");
-        create_client(None, None, skip_ssl_validation)
-    })
+    create_client(proxy_https, tls_cert_file, skip_ssl_validation)
+        .or_else(|e| {
+            if tls_cert_file.is_none() {
+                return Err(e);
+            }
+            error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no custom certificate");
+            create_client(proxy_https, None, skip_ssl_validation)
+        })
+        .or_else(|e| {
+            if proxy_https.is_none() {
+                return Err(e);
+            }
+            error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no proxy");
+            create_client(None, None, skip_ssl_validation)
+        })
 }
 
 /// [`create_client`] with the public roots the proxy tunnel starts from. They are the
@@ -768,6 +780,22 @@ QUI=
             .expect("direct request should succeed");
         assert_eq!(resp.status(), 200);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A bad certificate must not drop a valid proxy: the request still goes through it.
+    #[tokio::test]
+    async fn bad_tls_cert_file_keeps_valid_proxy() {
+        let (connects, hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let server = spawn_tls_server(hits.clone()).await;
+        let proxy = spawn_connect_proxy(connects.clone()).await;
+        let missing = "/nonexistent/ca.pem".to_string();
+
+        let client = create_client_or_fallback(Some(&proxy_url(proxy)), Some(&missing), false)
+            .expect("client");
+        // The server's private CA is not trusted without the cert, so the request fails,
+        // but only after a CONNECT through the proxy.
+        assert!(get(&client, server).await.is_err());
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -1309,19 +1309,16 @@ fn start_metrics_flushers(
     }
 
     for (endpoint_url, api_keys) in &config.additional_endpoints {
-        let dd_url = match DdUrl::new(endpoint_url.clone()) {
-            Ok(url) => url,
+        let prefix_override = match DdUrl::new(endpoint_url.clone()) {
+            Ok(url) => MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None),
             Err(err) => {
-                error!(
-                    "Invalid additional endpoint: {err}. Falling back to 'https://app.datadoghq.com'"
-                );
-                DdUrl::new("https://app.datadoghq.com".to_string())
-                    .expect("additional endpoint fallback URL is invalid")
+                error!("Skipping invalid metrics additional endpoint: {err}");
+                continue;
             }
         };
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(Some(dd_url), None);
-        let metrics_intake_url = MetricsIntakeUrlPrefix::new(None, prefix_override)
-            .expect("can't parse additional endpoint URL");
+        let Ok(metrics_intake_url) = MetricsIntakeUrlPrefix::new(None, prefix_override) else {
+            continue;
+        };
 
         // Create a flusher for each endpoint URL and API key pair
         for api_key in api_keys {
@@ -1450,7 +1447,11 @@ async fn start_api_runtime_proxy(
     )
     .await
     .inspect_err(|e| {
-        error!("PROXY | Failed to start the API runtime proxy, running without it: {e}");
+        error!(
+            "PROXY | Failed to start the API runtime proxy, running without it: {e}. \
+            The runtime still targets 127.0.0.1:9000 (AWS_LAMBDA_RUNTIME_API set by \
+            /opt/datadog_wrapper), so its Runtime API calls can fail"
+        );
     })
     .ok()
 }
@@ -1505,7 +1506,9 @@ mod dsm_config_tests {
 
 #[cfg(test)]
 mod metrics_intake_url_tests {
-    use crate::{Config, metrics_intake_url_prefix};
+    use crate::{Config, metrics_intake_url_prefix, start_metrics_flushers};
+    use dogstatsd::{aggregator::AggregatorService, api_key::ApiKeyFactory, metric::EMPTY_TAGS};
+    use std::{collections::HashMap, sync::Arc};
 
     fn prefix(config: &Config) -> String {
         metrics_intake_url_prefix(config)
@@ -1533,6 +1536,31 @@ mod metrics_intake_url_tests {
         assert_eq!(prefix(&config), "https://api.datadoghq.eu");
     }
 
+    #[tokio::test]
+    async fn invalid_metrics_additional_endpoint_is_skipped() {
+        let config = Arc::new(Config {
+            site: "datadoghq.com".to_string(),
+            additional_endpoints: HashMap::from([
+                ("not a url".to_string(), vec!["key-1".to_string()]),
+                (
+                    "https://app.datadoghq.eu".to_string(),
+                    vec!["key-2".to_string(), "key-3".to_string()],
+                ),
+            ]),
+            ..Default::default()
+        });
+        let (_, aggregator_handle) =
+            AggregatorService::new(EMPTY_TAGS, 1024).expect("aggregator service");
+        let flushers = start_metrics_flushers(
+            Arc::new(ApiKeyFactory::new("key")),
+            &aggregator_handle,
+            &config,
+            &reqwest::Client::new(),
+        );
+        // The main flusher and one per key of the valid endpoint.
+        assert_eq!(flushers.len(), 3);
+    }
+
     #[test]
     fn valid_dd_dd_url_wins_over_site() {
         let config = Config {
@@ -1551,6 +1579,7 @@ mod telemetry_setup_tests {
     use httpmock::prelude::*;
 
     #[tokio::test]
+    #[serial_test::serial(bottlecap_ports)]
     async fn subscribes_with_fallback_port_when_telemetry_port_is_taken() {
         // Hold the port. If another process holds it already, it is taken all the same.
         let _held = std::net::TcpListener::bind(("0.0.0.0", TELEMETRY_PORT));

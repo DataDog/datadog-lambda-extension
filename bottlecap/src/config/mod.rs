@@ -43,7 +43,20 @@ pub fn get_config(config_directory: &Path) -> Config {
     }
     config.ext.apply_experimental_features_gate();
     sanitize_intake_urls(&mut config);
+    reject_zero_flush_interval(&mut config.ext);
     config
+}
+
+/// A zero interval would flush in a tight loop, and `tokio::time::interval(0)` panics.
+fn reject_zero_flush_interval(ext: &mut LambdaConfig) {
+    if let UpstreamFlushStrategy::Periodically(p)
+    | UpstreamFlushStrategy::EndPeriodically(p)
+    | UpstreamFlushStrategy::Continuously(p) = &ext.serverless_flush_strategy
+        && p.interval == 0
+    {
+        tracing::warn!("Invalid flush strategy interval of 0 ms, using the default flush strategy");
+        ext.serverless_flush_strategy = UpstreamFlushStrategy::Default;
+    }
 }
 
 const DEFAULT_SITE: &str = "datadoghq.com";
@@ -795,6 +808,21 @@ mod lambda_config_tests {
             config.ext.serverless_flush_strategy,
             UpstreamFlushStrategy::Default
         );
+    }
+
+    #[test]
+    fn flush_strategy_zero_interval_falls_back_to_default() {
+        for strategy in ["periodically,0", "end,0", "continuously,0"] {
+            let config = load(|jail| {
+                jail.set_env("DD_SERVERLESS_FLUSH_STRATEGY", strategy);
+                Ok(())
+            });
+            assert_eq!(
+                config.ext.serverless_flush_strategy,
+                UpstreamFlushStrategy::Default,
+                "{strategy}"
+            );
+        }
     }
 
     #[test]
