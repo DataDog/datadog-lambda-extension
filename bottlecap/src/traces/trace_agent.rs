@@ -5,6 +5,7 @@ use axum::{
     Router,
     extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::{any, post},
 };
@@ -96,6 +97,17 @@ pub const TRACE_REQUEST_BODY_LIMIT: usize = 50 * 1024 * 1024;
 pub const DEFAULT_REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// Tracers send EVP batches of about 5 MiB at most; the Agent's EVP proxy accepts 10 MiB.
 const EVP_PROXY_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+/// Headers the EVP proxy forwards, the same list as the Datadog Agent's EVP proxy.
+/// Any other header a client sends is dropped.
+const EVP_PROXY_ALLOWED_HEADERS: [&str; 7] = [
+    "Content-Type",
+    "Accept-Encoding",
+    "Content-Encoding",
+    "User-Agent",
+    "DD-CI-PROVIDER-NAME",
+    "DD-EVP-ORIGIN",
+    "DD-EVP-ORIGIN-VERSION",
+];
 pub const MAX_CONTENT_LENGTH: usize = 50 * 1024 * 1024;
 const LAMBDA_LOAD_SPAN: &str = "aws.lambda.load";
 
@@ -149,6 +161,12 @@ pub struct ProxyState {
 /// `RequestBodyLimitLayer` on its sub-router.
 pub trait RouterExtension: Send + Sync {
     fn extend(&self, router: Router) -> Result<Router, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Paths to list in `/info` so tracers and wrappers can detect them.
+    /// Defaults to none.
+    fn endpoints(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Barrier over the forwarder tasks that move accepted payloads from the
@@ -508,10 +526,20 @@ impl TraceAgent {
                 post(Self::ffe_flag_evaluation_proxy),
             )
             .route(FFE_EXPOSURES_ENDPOINT_PATH, post(Self::ffe_exposures_proxy))
+            // Inside the body limit, so that layer still sees `Content-Length`.
+            .layer(middleware::map_request(keep_evp_allowed_headers))
             .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
-        let info_router = Router::new().route(INFO_ENDPOINT_PATH, any(Self::info));
+        let extension_endpoints: Vec<&'static str> = self
+            .router_extensions
+            .iter()
+            .flat_map(|extension| extension.endpoints().iter().copied())
+            .collect();
+        let info_router = Router::new().route(
+            INFO_ENDPOINT_PATH,
+            any(move || Self::info(extension_endpoints.clone())),
+        );
 
         let mut router = Router::new()
             .merge(trace_router)
@@ -707,29 +735,32 @@ impl TraceAgent {
     }
 
     #[allow(clippy::unused_async)]
-    async fn info() -> Response {
+    async fn info(extension_endpoints: Vec<&'static str>) -> Response {
+        let mut endpoints = vec![
+            V4_TRACE_ENDPOINT_PATH,
+            V5_TRACE_ENDPOINT_PATH,
+            STATS_ENDPOINT_PATH,
+            DSM_AGENT_PATH,
+            PROFILING_ENDPOINT_PATH,
+            INFO_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            EVP_PROXY_V2_BASE_PATH,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+            V1_DEBUGGER_ENDPOINT_PATH,
+            V2_DEBUGGER_ENDPOINT_PATH,
+            DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
+        ];
+        // Only advertised when the route is registered, so tracers and wrappers can detect it.
+        endpoints.extend(extension_endpoints);
         let response_json = json!(
             {
-                "endpoints": [
-                    V4_TRACE_ENDPOINT_PATH,
-                    V5_TRACE_ENDPOINT_PATH,
-                    STATS_ENDPOINT_PATH,
-                    DSM_AGENT_PATH,
-                    PROFILING_ENDPOINT_PATH,
-                    INFO_ENDPOINT_PATH,
-                    LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
-                    LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
-                    LLM_OBS_SPANS_ENDPOINT_PATH,
-                    EVP_PROXY_V2_BASE_PATH,
-                    FFE_FLAG_EVALUATION_ENDPOINT_PATH,
-                    FFE_EXPOSURES_ENDPOINT_PATH,
-                    V1_DEBUGGER_ENDPOINT_PATH,
-                    V2_DEBUGGER_ENDPOINT_PATH,
-                    DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
-                ],
-                // The proxy flusher keeps these two headers. Agentless flag discovery needs
-                // both listed before it uses the local route.
-                "evp_proxy_allowed_headers": ["DD-EVP-ORIGIN", "DD-EVP-ORIGIN-VERSION"],
+                "endpoints": endpoints,
+                // Agentless flag discovery needs both origin headers listed before it
+                // uses the local route.
+                "evp_proxy_allowed_headers": EVP_PROXY_ALLOWED_HEADERS,
                 "client_drop_p0s": false,
             }
         );
@@ -1011,6 +1042,21 @@ impl TraceAgent {
     pub fn ingest_barrier(&self) -> IngestBarrier {
         self.ingest_barrier.clone()
     }
+}
+
+/// Drops every header not in [`EVP_PROXY_ALLOWED_HEADERS`].
+async fn keep_evp_allowed_headers(mut request: Request) -> Request {
+    let headers = request.headers_mut();
+    *headers = headers
+        .iter()
+        .filter(|(name, _)| {
+            EVP_PROXY_ALLOWED_HEADERS
+                .iter()
+                .any(|allowed| name.as_str().eq_ignore_ascii_case(allowed))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    request
 }
 
 fn handle_reparenting(reparenting_info: &mut VecDeque<ReparentingInfo>, span: &mut pb::Span) {
@@ -1431,7 +1477,7 @@ mod tests {
     /// slash; agentless flag discovery needs both identity headers.
     #[tokio::test]
     async fn info_advertises_evp_proxy_for_feature_flags() {
-        let response = TraceAgent::info().await;
+        let response = TraceAgent::info(Vec::new()).await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("info body");
@@ -1469,6 +1515,52 @@ mod tests {
                 "missing {header} in {headers:?}"
             );
         }
+    }
+
+    /// Wrappers and tracers detect the flag config route in `/info`, so it is listed
+    /// only when the pass-through route is registered.
+    #[tokio::test]
+    async fn info_lists_flag_config_route_only_with_passthrough() {
+        async fn info_endpoints(agent: TraceAgent) -> Vec<String> {
+            let response = agent
+                .make_router()
+                .expect("make_router")
+                .oneshot(
+                    Request::builder()
+                        .uri("/info")
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("info body");
+            let info: serde_json::Value = serde_json::from_slice(&body).expect("info json");
+            info["endpoints"]
+                .as_array()
+                .expect("endpoints")
+                .iter()
+                .filter_map(|e| e.as_str().map(str::to_string))
+                .collect()
+        }
+
+        // Literal, not the production constant, so a typo fails here.
+        let path = "/api/v2/feature-flagging/config/rules-based/server";
+        assert!(
+            !info_endpoints(build_test_agent())
+                .await
+                .contains(&path.to_string())
+        );
+
+        let config = config::Config::default();
+        let passthrough = Passthrough::new(
+            &config,
+            Arc::new(dogstatsd::api_key::ApiKeyFactory::new("test-key")),
+            reqwest::Client::new(),
+        );
+        let agent = build_test_agent().with_router_extension(Arc::new(passthrough));
+        assert!(info_endpoints(agent).await.contains(&path.to_string()));
     }
 
     /// EVP paths without a route return 404 and are not buffered.
@@ -1528,6 +1620,50 @@ mod tests {
                 assert_eq!(response.status(), expected, "{path} with {size} bytes");
                 let queued = agent.proxy_aggregator.lock().await.get_batch().len();
                 assert_eq!(queued, usize::from(expected == StatusCode::OK), "{path}");
+            }
+        }
+    }
+
+    /// EVP routes queue only the Agent's allowed headers, so credentials or other
+    /// headers a client sends never reach the intake.
+    #[tokio::test]
+    async fn evp_proxy_routes_forward_only_allowed_headers() {
+        for path in [
+            LLM_OBS_SPANS_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH,
+            LLM_OBS_EVAL_METRIC_ENDPOINT_PATH_V2,
+            FFE_FLAG_EVALUATION_ENDPOINT_PATH,
+            FFE_EXPOSURES_ENDPOINT_PATH,
+        ] {
+            let agent = build_test_agent();
+            let router = agent.make_router().expect("make_router");
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Content-Type", "application/json")
+                        .header("Content-Encoding", "gzip")
+                        .header("DD-EVP-ORIGIN", "dd-trace-py")
+                        .header("DD-EVP-ORIGIN-VERSION", "4.17.0")
+                        .header("Authorization", "Bearer secret")
+                        .header("Cookie", "session=secret")
+                        .header("X-Custom", "value")
+                        .body(Body::from("{}"))
+                        .expect("build request"),
+                )
+                .await
+                .expect("route response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+
+            let batch = agent.proxy_aggregator.lock().await.get_batch();
+            let headers = &batch[0].headers;
+            assert_eq!(headers["content-type"], "application/json", "{path}");
+            assert_eq!(headers["content-encoding"], "gzip", "{path}");
+            assert_eq!(headers["dd-evp-origin"], "dd-trace-py", "{path}");
+            assert_eq!(headers["dd-evp-origin-version"], "4.17.0", "{path}");
+            for dropped in ["authorization", "cookie", "x-custom"] {
+                assert!(!headers.contains_key(dropped), "{path} kept {dropped}");
             }
         }
     }

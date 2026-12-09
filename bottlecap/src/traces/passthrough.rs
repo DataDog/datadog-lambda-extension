@@ -84,6 +84,10 @@ impl RouterExtension for Passthrough {
     fn extend(&self, router: Router) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
         Ok(router.merge(self.clone().router()))
     }
+
+    fn endpoints(&self) -> &'static [&'static str] {
+        &[FLAG_CONFIG_PATH]
+    }
 }
 
 async fn flag_config(
