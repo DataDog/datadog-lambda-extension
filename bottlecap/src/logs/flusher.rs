@@ -231,13 +231,15 @@ impl LogsFlusher {
             config.logs_config_logs_dd_url.clone()
         };
 
-        // Create primary flusher
-        flushers.push(Flusher::new(
-            Arc::clone(&api_key_factory),
-            endpoint,
-            config.clone(),
-            client.clone(),
-        ));
+        // An empty URL means the site is invalid, which `get_config` logged already.
+        if !endpoint.is_empty() {
+            flushers.push(Flusher::new(
+                Arc::clone(&api_key_factory),
+                endpoint,
+                config.clone(),
+                client.clone(),
+            ));
+        }
 
         // Create flushers for additional endpoints
         for endpoint in &config.logs_config_additional_endpoints {

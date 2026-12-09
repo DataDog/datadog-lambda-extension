@@ -132,8 +132,14 @@ pub fn build_trace_agent(
         stats_aggregator.clone(),
         Arc::clone(config),
         trace_http_client.clone(),
-        stats_url_override
-            .unwrap_or_else(|| libdd_trace_utils::config_utils::trace_stats_url(&config.site)),
+        stats_url_override.unwrap_or_else(|| {
+            // `get_config` leaves an invalid site empty: send no stats.
+            if config.site.is_empty() {
+                String::new()
+            } else {
+                libdd_trace_utils::config_utils::trace_stats_url(&config.site)
+            }
+        }),
     ));
 
     let stats_processor = Arc::new(stats_processor::ServerlessStatsProcessor {});

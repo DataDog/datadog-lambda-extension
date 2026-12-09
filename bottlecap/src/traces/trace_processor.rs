@@ -654,9 +654,9 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 tracer_payload.tags.extend(tags.clone());
             }
         }
-        // `get_config` already replaced an invalid `apm_dd_url`.
+        // `get_config` logged an invalid site or `apm_dd_url` once and left it empty.
         let Ok(url) = hyper::Uri::from_str(&config.apm_dd_url) else {
-            error!("TRACE_PROCESSOR | Invalid trace intake URL, dropping traces");
+            debug!("TRACE_PROCESSOR | No valid trace intake URL, dropping traces");
             return (None, payload);
         };
         let endpoint = Endpoint {

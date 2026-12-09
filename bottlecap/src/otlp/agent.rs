@@ -449,6 +449,8 @@ impl Agent {
         };
         let intake_url = match config.ext.otlp_config_metrics_dd_url.as_deref() {
             Some(url) => url.trim_end_matches('/').to_string(),
+            // `get_config` logged an invalid site once and left it empty: send nothing.
+            None if config.site.is_empty() => return Self::otlp_success_response(encoding),
             None => format!("https://otlp.{}", config.site),
         };
         parts.headers.insert(
@@ -621,6 +623,7 @@ mod tests {
     async fn test_v1_metrics_sends_resource_attributes_as_tags_when_configured() {
         let metrics_proxy = MetricsProxy {
             config: Arc::new(Config {
+                site: "datadoghq.eu".to_string(),
                 otlp_config_metrics_resource_attributes_as_tags: true,
                 ..Config::default()
             }),

@@ -1017,6 +1017,10 @@ impl TraceAgent {
             }
         };
 
+        // `get_config` logged an invalid site once and left it empty: send nothing.
+        if config.site.is_empty() {
+            return (StatusCode::OK, format!("Dropped request for {context}")).into_response();
+        }
         let target_url = format!("https://{}.{}{}", backend_domain, config.site, backend_path);
         let proxy_request = ProxyRequest {
             headers: parts.headers,
@@ -1270,7 +1274,10 @@ mod tests {
     }
 
     fn build_test_agent_with_aggregator() -> (TraceAgent, AggregatorHandle) {
-        let config = Arc::new(config::Config::default());
+        let config = Arc::new(config::Config {
+            site: "datadoghq.com".to_string(),
+            ..config::Config::default()
+        });
         let (concentrator_svc, concentrator) = StatsConcentratorService::new(Arc::clone(&config));
         tokio::spawn(concentrator_svc.run());
         let (aggregator_svc, aggregator_handle) = AggregatorService::default();
@@ -1580,6 +1587,27 @@ mod tests {
                 assert_eq!(queued, usize::from(expected == StatusCode::OK), "{path}");
             }
         }
+    }
+
+    /// An invalid site (left empty by `get_config`) sends nothing to another region.
+    #[tokio::test]
+    async fn proxy_routes_queue_nothing_with_invalid_site() {
+        let mut agent = build_test_agent();
+        agent.config = Arc::new(config::Config::default());
+        let router = agent.make_router().expect("make_router");
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(FFE_EXPOSURES_ENDPOINT_PATH)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(agent.proxy_aggregator.lock().await.get_batch().is_empty());
     }
 
     /// EVP routes queue only the Agent's allowed headers, so credentials or other

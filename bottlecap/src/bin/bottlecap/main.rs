@@ -382,8 +382,8 @@ async fn extension_loop_active(
     let proxy_aggregator = Arc::new(TokioMutex::new(proxy_aggregator::Aggregator::default()));
 
     // Extension-side Data Streams Monitoring (consume checkpoints), gated by
-    // DD_DATA_STREAMS_ENABLED.
-    let dsm_processor = if config.ext.dsm_consume_enabled {
+    // DD_DATA_STREAMS_ENABLED. An empty `apm_dd_url` is invalid (see `get_config`).
+    let dsm_processor = if config.ext.dsm_consume_enabled && !config.apm_dd_url.is_empty() {
         let canonical_resource_name = tags_provider.get_canonical_resource_name();
         let dsm_service = resolve_dsm_service(
             config.service.as_deref(),
@@ -1294,18 +1294,15 @@ fn start_metrics_flushers(
 ) -> Vec<MetricsFlusher> {
     let mut flushers = Vec::new();
 
-    match metrics_intake_url_prefix(config) {
-        Ok(metrics_intake_url_prefix) => {
-            flushers.push(MetricsFlusher::new(MetricsFlusherConfig {
-                api_key_factory,
-                aggregator_handle: metrics_aggr_handle.clone(),
-                metrics_intake_url_prefix,
-                client: client.clone(),
-                retry_strategy: DsdRetryStrategy::Immediate(3),
-                compression_level: config.metrics_config_compression_level,
-            }));
-        }
-        Err(e) => error!("Skipping the metrics flusher: {e}"),
+    if let Some(metrics_intake_url_prefix) = metrics_intake_url_prefix(config) {
+        flushers.push(MetricsFlusher::new(MetricsFlusherConfig {
+            api_key_factory,
+            aggregator_handle: metrics_aggr_handle.clone(),
+            metrics_intake_url_prefix,
+            client: client.clone(),
+            retry_strategy: DsdRetryStrategy::Immediate(3),
+            compression_level: config.metrics_config_compression_level,
+        }));
     }
 
     for (endpoint_url, api_keys) in &config.additional_endpoints {
@@ -1337,26 +1334,29 @@ fn start_metrics_flushers(
     flushers
 }
 
-/// Uses `DD_DD_URL`, else `DD_URL`, else the site. An invalid URL falls back to the site.
-fn metrics_intake_url_prefix(
-    config: &Config,
-) -> Result<MetricsIntakeUrlPrefix, dogstatsd::datadog::MissingIntakeUrlError> {
+/// Uses `DD_DD_URL`, else `DD_URL`, else the site. An invalid value returns `None`, so
+/// metrics are not sent, like datadog-agent. It never falls back to another URL.
+fn metrics_intake_url_prefix(config: &Config) -> Option<MetricsIntakeUrlPrefix> {
     let prefix_override = if !config.dd_url.is_empty() {
-        DdDdUrl::new(config.dd_url.clone())
-            .inspect_err(|e| error!("Invalid DD_DD_URL: {e}, using the site for metrics"))
-            .ok()
-            .and_then(|url| MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(url)))
+        let url = DdDdUrl::new(config.dd_url.clone())
+            .inspect_err(|e| {
+                error!("Misconfiguration: invalid DD_DD_URL: {e}, metrics will not be sent");
+            })
+            .ok()?;
+        MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(url))
     } else if !config.url.is_empty() {
-        DdUrl::new(config.url.clone())
-            .inspect_err(|e| error!("Invalid DD_URL: {e}, using the site for metrics"))
-            .ok()
-            .and_then(|url| MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None))
+        let url = DdUrl::new(config.url.clone())
+            .inspect_err(|e| {
+                error!("Misconfiguration: invalid DD_URL: {e}, metrics will not be sent");
+            })
+            .ok()?;
+        MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None)
     } else {
         None
     };
-    // `get_config` already replaced an invalid site with the default.
+    // `get_config` logged an invalid site already and left it empty.
     let site = MetricsSite::new(config.site.clone()).ok();
-    MetricsIntakeUrlPrefix::new(site, prefix_override)
+    MetricsIntakeUrlPrefix::new(site, prefix_override).ok()
 }
 
 async fn setup_telemetry_client(
@@ -1510,30 +1510,44 @@ mod metrics_intake_url_tests {
     use dogstatsd::{aggregator::AggregatorService, api_key::ApiKeyFactory, metric::EMPTY_TAGS};
     use std::{collections::HashMap, sync::Arc};
 
-    fn prefix(config: &Config) -> String {
-        metrics_intake_url_prefix(config)
-            .expect("metrics intake url")
-            .to_string()
+    fn prefix(config: &Config) -> Option<String> {
+        metrics_intake_url_prefix(config).map(|p| p.to_string())
     }
 
     #[test]
-    fn invalid_dd_dd_url_falls_back_to_site() {
+    fn invalid_dd_dd_url_turns_off_metrics() {
         let config = Config {
             site: "datadoghq.eu".to_string(),
             dd_url: "https://bad host".to_string(),
             ..Default::default()
         };
-        assert_eq!(prefix(&config), "https://api.datadoghq.eu");
+        assert_eq!(prefix(&config), None);
     }
 
     #[test]
-    fn invalid_dd_url_falls_back_to_site() {
+    fn invalid_dd_url_turns_off_metrics() {
         let config = Config {
             site: "datadoghq.eu".to_string(),
             url: "not a url".to_string(),
             ..Default::default()
         };
-        assert_eq!(prefix(&config), "https://api.datadoghq.eu");
+        assert_eq!(prefix(&config), None);
+    }
+
+    #[test]
+    fn invalid_site_turns_off_metrics() {
+        // `get_config` leaves an invalid site empty.
+        let config = Config::default();
+        assert_eq!(prefix(&config), None);
+    }
+
+    #[test]
+    fn site_is_used_without_override() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config).as_deref(), Some("https://api.datadoghq.eu"));
     }
 
     #[tokio::test]
@@ -1568,7 +1582,10 @@ mod metrics_intake_url_tests {
             dd_url: "https://custom.example.com".to_string(),
             ..Default::default()
         };
-        assert_eq!(prefix(&config), "https://custom.example.com");
+        assert_eq!(
+            prefix(&config).as_deref(),
+            Some("https://custom.example.com")
+        );
     }
 }
 

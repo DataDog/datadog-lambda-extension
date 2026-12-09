@@ -40,11 +40,16 @@ impl StatsFlusher {
         http_client: HttpClient,
         stats_url: String,
     ) -> Self {
-        let stats_url = hyper::Uri::from_str(&stats_url)
-            .inspect_err(|e| {
-                error!("STATS | Invalid stats URL {stats_url:?}: {e}, stats will not be sent");
-            })
-            .ok();
+        // An empty URL means the site is invalid, which `get_config` logged already.
+        let stats_url = if stats_url.is_empty() {
+            None
+        } else {
+            hyper::Uri::from_str(&stats_url)
+                .inspect_err(|e| {
+                    error!("STATS | Invalid stats URL {stats_url:?}: {e}, stats will not be sent");
+                })
+                .ok()
+        };
         StatsFlusher {
             aggregator,
             config,

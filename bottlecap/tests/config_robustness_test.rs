@@ -99,8 +99,9 @@ one_wrong_field_costs_only_itself!(
 );
 one_wrong_field_costs_only_itself!(wrong_type_log_level, "DD_LOG_LEVEL", "[a]");
 
-/// An invalid `DD_SITE` with no metrics URL override: the site falls back to
-/// the default instead of a panic at INIT.
+/// An invalid `DD_SITE` with no URL override: like datadog-agent, nothing that
+/// derives its URL from the site is sent (no fallback to another region), and
+/// the extension still registers, reaches `/next` and exits cleanly.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
 async fn invalid_site_does_not_crash_init() {
@@ -109,6 +110,8 @@ async fn invalid_site_does_not_crash_init() {
         .bottlecap()
         .remove_env("DD_DD_URL")
         .remove_env("DD_URL")
+        .remove_env("DD_APM_DD_URL")
+        .remove_env("DD_LOGS_CONFIG_LOGS_DD_URL")
         .env("DD_SITE", "datadoghq.com/bad path")
         .spawn();
     let deadline = s
@@ -123,4 +126,21 @@ async fn invalid_site_does_not_crash_init() {
         bc.log_tail(40)
     );
     s.shutdown_cleanly(&mut bc).await;
+    // Counting is the point here: no request of any kind may reach an intake.
+    assert!(
+        s.intake.requests().is_empty(),
+        "data was sent with an invalid site. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+    let api_intake_requests: Vec<String> = s
+        .api
+        .request_lines()
+        .into_iter()
+        .filter(|line| !line.contains("/extension/") && !line.contains("/telemetry"))
+        .collect();
+    assert!(
+        api_intake_requests.is_empty(),
+        "data was sent to the extensions API address: {api_intake_requests:?}"
+    );
 }
