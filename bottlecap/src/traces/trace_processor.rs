@@ -976,10 +976,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     #[cfg_attr(miri, ignore)]
     async fn test_process_trace() {
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
         let start = get_current_timestamp_nanos();
 
         let tags_provider = create_tags_provider(create_test_config());
@@ -2904,10 +2901,7 @@ mod tests {
     async fn test_stats_skip_guard_via_send_processed_traces() {
         use crate::traces::stats_concentrator_service::StatsConcentratorService;
 
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
 
         // (compute_on_extension, client_computed_stats) -> stats payload expected?
         let cases = [

@@ -52,15 +52,14 @@ hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hex = { version = "0.4", default-features = false, features = ["std"] }
 base64 = { version = "0.22", default-features = false }
-# Keep rustls below 0.23.45 while AWS-LC-FIPS 4.x is uncertified.
-rustls = { version = ">=0.23.18, <0.23.45", default-features = false }
-# Constrain the transitive FIPS crypto backend: aws-lc-rs 1.18 switches to
-# AWS-LC-FIPS 4.x, pending FIPS 140-3 certification. Lift this bound only
-# after 4.x certification is verified. See deny.toml and
-# DataDog/serverless-components#173.
-aws-lc-rs = { version = ">=1, <1.18", default-features = false, optional = true }
-# Transitive via rustls. Pinned to >=0.103.13 so cargo deny passes (RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104).
-rustls-webpki = { version = "0.103.13", default-features = false }
+rustls = { version = "0.23.46", default-features = false }
+# Constrain the transitive FIPS crypto backend to NIST CMVP-certified
+# AWS-LC-FIPS 4.x (certificates #5595 dynamic, #5596 static; see
+# aws/aws-lc#3830). Matches datadog-fips; re-check CMVP coverage before
+# raising this bound. See deny.toml.
+aws-lc-rs = { version = ">=1.18, <1.20", default-features = false, optional = true }
+# Transitive via rustls. Pinned to >=0.103.16 so cargo deny passes (RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104, RUSTSEC-2026-0382).
+rustls-webpki = { version = "0.103.16", default-features = false }
 rustls-pemfile = { version = "2.0", default-features = false, features = ["std"] }
 rustls-pki-types = { version = "1.0", default-features = false }
 hyper-rustls = { version = "0.27.7", default-features = false }
@@ -94,7 +93,7 @@ tower-service = { version = "0.3", default-features = false }
 # method in favor of our
 # datadog_fips::reqwest_adapter::create_reqwest_client_builder. An example can
 # be found in the clippy.toml file adjacent to this Cargo.toml.
-datadog-protos = { version = "0.1.0", default-features = false, git = "https://github.com/DataDog/saluki/", rev = "f863626dbfe3c59bb390985fa6530b0621c2a0a2"}
+datadog-protos = { version = "0.1.0", default-features = false, git = "https://github.com/DataDog/saluki/", rev = "8c80abeb47b009aaea1822fbf00a967019e45926"}
 # Pin the libdd crates used by Bottlecap's trace pipeline to the release line
 # required by serverless-components PR #196.
 libdd-capabilities = "4.0.1"
@@ -105,15 +104,15 @@ libdd-trace-normalization = "4.3.1"
 libdd-trace-obfuscation = { version = "12.0.0", default-features = false }
 libdd-trace-stats = { version = "13.0.0", default-features = false }
 datadog-opentelemetry = { version = "0.6.0", default-features = false, features = ["_unstable_propagation"] }
-dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
-datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
-datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
-datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
-datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", default-features = false }
+dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", default-features = false }
+datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", default-features = false }
+datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", default-features = false }
+datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", default-features = false }
+datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", default-features = false }
 # Shared mock APM intake crate from serverless-components, linked only by the
 # standalone mock-intake binary behind the `mock-intake` feature. The APM /
 # DSM integration tests consume it as an ungated dev-dependency below.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f", optional = true }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc", optional = true }
 libddwaf = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["serde"] }
 # Enables the crypto provider libddwaf-sys needs to download prebuilt WAF binaries.
 libddwaf-sys = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["aws-lc-rs"] }
@@ -129,7 +128,7 @@ tempfile = "3.20"
 protobuf = { version = "3.7", default-features = false }
 # Shared mock APM intake for the APM / DSM integration tests. Ungated so the
 # tests run in every feature set.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f" }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "fe7bc8705de51ce990af6ee3a49360b0023806dc" }
 
 [build-dependencies]
 # No external dependencies needed for the build script

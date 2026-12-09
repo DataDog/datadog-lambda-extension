@@ -213,7 +213,7 @@ impl SleepCapability for HttpClient {
 }
 
 /// Initialize the crypto provider needed for setting custom root certificates.
-fn ensure_crypto_provider_initialized() {
+pub(crate) fn ensure_crypto_provider_initialized() {
     static INIT_CRYPTO_PROVIDER: LazyLock<()> = LazyLock::new(|| {
         // FIPS builds use the FIPS-validated aws-lc-rs provider, non-FIPS
         // builds use ring (the libdatadog default). Pick based on the bottlecap
@@ -221,6 +221,8 @@ fn ensure_crypto_provider_initialized() {
         #[cfg(all(unix, feature = "fips"))]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         #[cfg(all(unix, not(feature = "fips")))]
+        // ring is deprecated in rustls 0.23.48 (no post-quantum), but is the intended non-FIPS provider.
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
 
         #[cfg(unix)]
