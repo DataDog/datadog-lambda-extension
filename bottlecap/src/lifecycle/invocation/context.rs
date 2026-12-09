@@ -356,6 +356,16 @@ impl ContextBuffer {
         }
     }
 
+    /// Removes the request ID from the FIFO pairing queues.
+    ///
+    /// Only a universal instrumentation event pops these queues. A runtime that never sends
+    /// one would add an entry per invocation and keep it for the sandbox's lifetime.
+    pub fn remove_unpaired_request_id(&mut self, request_id: &str) {
+        self.invoke_events_request_ids.retain(|id| id != request_id);
+        self.platform_runtime_done_events_request_ids
+            .retain(|id| id != request_id);
+    }
+
     // ========================================================================
     // Managed Instance Mode: Request ID-Based Pairing Methods
     // ========================================================================
@@ -926,6 +936,25 @@ mod tests {
                 .unwrap(),
             &request_id2
         );
+    }
+
+    #[test]
+    fn test_remove_unpaired_request_id() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+
+        for request_id in ["req-1", "req-2"] {
+            assert!(buffer.pair_invoke_event(request_id).is_none());
+            assert!(
+                buffer
+                    .pair_platform_runtime_done_event(request_id)
+                    .is_none()
+            );
+        }
+
+        buffer.remove_unpaired_request_id("req-1");
+
+        assert_eq!(buffer.invoke_events_request_ids, ["req-2"]);
+        assert_eq!(buffer.platform_runtime_done_events_request_ids, ["req-2"]);
     }
 
     #[test]

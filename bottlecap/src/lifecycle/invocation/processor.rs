@@ -786,6 +786,9 @@ impl Processor {
         // Prune DSM idempotency state at the same lifecycle boundary as the context,
         // not on flush. A flush can happen while an invocation is still active.
         self.dsm_processed_request_ids.remove(request_id);
+        // Without universal instrumentation, nothing else removes the invocation from the
+        // FIFO pairing queues.
+        self.context_buffer.remove_unpaired_request_id(request_id);
         // Prune the corresponding reparenting entry so that update_reparenting does not
         // warn about a missing context for already-completed invocations.
         self.context_buffer
@@ -3439,6 +3442,54 @@ mod tests {
         p.release_invocation_context(&request_id);
 
         assert!(!p.dsm_processed_request_ids.contains(&request_id));
+    }
+
+    #[tokio::test]
+    async fn fifo_pairing_queues_are_cleared_with_invocation_context() {
+        let mut p = setup();
+        let config = Arc::clone(&p.config);
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let trace_sender = make_trace_sender(config);
+
+        // Invocations of a runtime that never calls start-invocation or end-invocation.
+        for i in 0..3 {
+            let request_id = format!("req-{i}");
+            p.on_invoke_event(request_id.clone());
+            p.on_platform_runtime_done(
+                &request_id,
+                RuntimeDoneMetrics {
+                    duration_ms: 100.0,
+                    produced_bytes: None,
+                },
+                Status::Success,
+                None,
+                Arc::clone(&tags_provider),
+                Arc::clone(&trace_sender),
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+            p.release_invocation_context(&request_id);
+        }
+
+        // A released invocation left in a queue would pair with these events.
+        let headers = HashMap::new();
+        let payload = json!({});
+        assert!(
+            p.context_buffer
+                .pair_universal_instrumentation_start_event(&headers, &payload)
+                .is_none(),
+            "a released invocation is still waiting for start-invocation"
+        );
+        assert!(
+            p.context_buffer
+                .pair_universal_instrumentation_end_event(&headers, &payload)
+                .is_none(),
+            "a released invocation is still waiting for end-invocation"
+        );
     }
 
     /// Two OOM signals for the same `request_id` increment the metric exactly once.
