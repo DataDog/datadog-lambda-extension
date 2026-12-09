@@ -201,14 +201,13 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
+pub(crate) mod test_utils {
+    use super::Formatter;
     use tracing::subscriber::with_default;
     use tracing_subscriber::fmt::Subscriber;
 
     /// Captures all output from a tracing subscriber using our `Formatter`.
-    fn capture_log<F: FnOnce()>(f: F) -> String {
+    pub(crate) fn capture_log<F: FnOnce()>(f: F) -> String {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let buf_clone = buf.clone();
 
@@ -243,6 +242,13 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::test_utils::capture_log;
+    use super::*;
 
     fn escaped(s: &str) -> String {
         let mut out = String::new();

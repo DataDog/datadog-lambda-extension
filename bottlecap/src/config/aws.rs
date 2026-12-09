@@ -113,47 +113,8 @@ pub fn check_lambda_memory_size() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logger::test_utils::capture_log;
     use serial_test::serial;
-    use std::sync::{Arc, Mutex};
-    use tracing::subscriber::with_default;
-    use tracing_subscriber::fmt::Subscriber;
-
-    struct WriterGuard(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for WriterGuard {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("write lock poisoned")
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn capture_logs<F: FnOnce()>(f: F) -> String {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let buf_clone = Arc::clone(&buf);
-
-        let subscriber = Subscriber::builder()
-            .with_writer(move || -> Box<dyn std::io::Write + Send> {
-                Box::new(WriterGuard(Arc::clone(&buf_clone)))
-            })
-            .with_max_level(tracing::Level::TRACE)
-            .with_level(true)
-            .with_target(false)
-            .without_time()
-            .event_format(crate::logger::Formatter)
-            .finish();
-
-        with_default(subscriber, f);
-
-        let lock = buf.lock().expect("test lock poisoned");
-        String::from_utf8(lock.clone()).expect("invalid UTF-8 in log output")
-    }
 
     #[test]
     #[serial]
@@ -163,7 +124,7 @@ mod tests {
                 jail.clear_env();
                 jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, memory_mb);
 
-                let output = capture_logs(check_lambda_memory_size);
+                let output = capture_log(check_lambda_memory_size);
                 let parsed: serde_json::Value =
                     serde_json::from_str(output.trim()).expect("valid JSON log line");
                 assert_eq!(parsed["status"], "ERROR");
@@ -189,7 +150,7 @@ mod tests {
                 jail.clear_env();
                 jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, memory_mb);
 
-                let output = capture_logs(check_lambda_memory_size);
+                let output = capture_log(check_lambda_memory_size);
                 assert!(
                     output.is_empty(),
                     "expected no log for {memory_mb} MB, got: {output}"
@@ -205,7 +166,7 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.clear_env();
 
-            let output = capture_logs(check_lambda_memory_size);
+            let output = capture_log(check_lambda_memory_size);
             assert!(
                 output.is_empty(),
                 "expected no log when unset, got: {output}"
@@ -222,7 +183,7 @@ mod tests {
                 jail.clear_env();
                 jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, invalid);
 
-                let output = capture_logs(check_lambda_memory_size);
+                let output = capture_log(check_lambda_memory_size);
                 assert!(
                     output.is_empty(),
                     "expected no log for invalid value {invalid:?}, got: {output}"
