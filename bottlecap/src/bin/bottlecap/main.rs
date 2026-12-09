@@ -482,8 +482,8 @@ async fn extension_loop_active(
     // AppSec processor (if enabled). The WAF build (ruleset decompression, JSON
     // parsing, and `libddwaf` compilation) is CPU-bound and only needed once the
     // first request payload is evaluated, which is strictly after the first
-    // `/next`. Defer it off the init critical path: consumers receive an
-    // awaitable handle and resolve it where they actually use the WAF.
+    // `/next`. Defer it off the init critical path: consumers lock the handle,
+    // which waits for the build and keeps their arrival order.
     let step_start_time = Instant::now();
     let appsec_processor = appsec::defer_processor(config);
     if appsec_processor.is_some() {
@@ -1478,7 +1478,6 @@ fn start_api_runtime_proxy(
         appsec_processor,
         propagator,
         config.ext.dsm_consume_enabled,
-        Arc::clone(config),
     )
     .ok()
 }

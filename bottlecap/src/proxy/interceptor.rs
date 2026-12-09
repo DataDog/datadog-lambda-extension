@@ -2,12 +2,8 @@ use crate::lifecycle::invocation::processor_service::InvocationProcessorHandle;
 use crate::lifecycle::invocation::triggers::IdentifiedTrigger;
 use crate::traces::propagation::DatadogCompositePropagator;
 use crate::{
-    appsec::{self, DeferredProcessor as AppSecProcessor},
-    config::Config,
-    config::aws::AwsConfig,
-    extension::EXTENSION_HOST,
-    lwa,
-    proxy::tee_body::TeeBodyWithCompletion,
+    appsec::DeferredProcessor as AppSecProcessor, config::aws::AwsConfig,
+    extension::EXTENSION_HOST, lwa, proxy::tee_body::TeeBodyWithCompletion,
 };
 use axum::{
     Router,
@@ -40,7 +36,6 @@ type InterceptorState = (
     Arc<DatadogCompositePropagator>,
     bool,
     Arc<Mutex<JoinSet<()>>>,
-    Arc<Config>,
 );
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +51,6 @@ pub fn start(
     appsec_processor: Option<AppSecProcessor>,
     propagator: Arc<DatadogCompositePropagator>,
     dsm_consume_enabled: bool,
-    config: Arc<Config>,
 ) -> Result<CancellationToken, Box<dyn std::error::Error>> {
     let socket = get_proxy_socket_address(aws_config.aws_lwa_proxy_lambda_runtime_api.as_ref());
     let shutdown_token = CancellationToken::new();
@@ -78,7 +72,6 @@ pub fn start(
         propagator,
         dsm_consume_enabled,
         tasks.clone(),
-        config,
     );
 
     let tasks_clone = tasks.clone();
@@ -197,7 +190,6 @@ async fn invocation_next_proxy(
         propagator,
         dsm_consume_enabled,
         tasks,
-        config,
     )): State<InterceptorState>,
     request: Request,
 ) -> Response {
@@ -242,24 +234,17 @@ async fn invocation_next_proxy(
         if let Ok(body) = intercepted_completion_receiver.await {
             debug!("PROXY | invocation_next_proxy | intercepted body completed");
 
-            if let Some(appsec_handle) = &appsec_processor
+            if let Some(appsec_processor) = appsec_processor
                 && let Some(request_id) = intercepted_parts_clone
                     .headers
                     .get("Lambda-Runtime-Aws-Request-Id")
                     .and_then(|v| v.to_str().ok())
                 && let Ok(trigger) = IdentifiedTrigger::from_slice(&body)
+                && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
             {
-                // Resolve the deferred WAF handle, awaiting its off-critical-path
-                // build if it has not finished yet. This is the first request
-                // payload to be evaluated, so it is the earliest point the WAF is
-                // actually needed.
-                if let Some(appsec_processor) = appsec::resolve(appsec_handle, &config).await {
-                    appsec_processor
-                        .lock()
-                        .await
-                        .process_invocation_next(request_id, &trigger)
-                        .await;
-                }
+                appsec_processor
+                    .process_invocation_next(request_id, &trigger)
+                    .await;
             }
 
             // Drive full LWA universal instrumentation only for LWA and the
@@ -318,7 +303,7 @@ async fn invocation_next_proxy(
 
 async fn invocation_response_proxy(
     Path((api_version, request_id)): Path<(String, String)>,
-    State((aws_config, client, invocation_processor, appsec_processor, _, _, tasks, config)): State<
+    State((aws_config, client, invocation_processor, appsec_processor, _, _, tasks)): State<
         InterceptorState,
     >,
     request: Request,
@@ -336,12 +321,10 @@ async fn invocation_response_proxy(
     join_set.spawn(async move {
         if let Ok(body) = outgoing_completion_receiver.await {
             debug!("PROXY | invocation_response_proxy | intercepted outgoing body completed");
-            if let Some(appsec_handle) = &appsec_processor
-                && let Some(appsec_processor) = appsec::resolve(appsec_handle, &config).await
+            if let Some(appsec_processor) = appsec_processor
+                && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
             {
                 appsec_processor
-                    .lock()
-                    .await
                     .process_invocation_result(&request_id, &body)
                     .await;
             }
@@ -401,14 +384,12 @@ async fn invocation_error_proxy(
     request: Request,
 ) -> Response {
     debug!("PROXY | invocation_error_proxy | api_version: {api_version}, request_id: {request_id}");
-    let State((_, _, _, appsec_processor, _, _, _, config)) = &state;
-    if let Some(appsec_handle) = appsec_processor
-        && let Some(appsec_processor) = appsec::resolve(appsec_handle, config).await
+    let State((_, _, _, appsec_processor, _, _, _)) = &state;
+    if let Some(appsec_processor) = appsec_processor
+        && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
     {
         // Marking any outstanding security context as finalized by sending a blank response.
         appsec_processor
-            .lock()
-            .await
             .process_invocation_result(&request_id, &Bytes::from("{}"))
             .await;
     }
@@ -417,7 +398,7 @@ async fn invocation_error_proxy(
 }
 
 async fn passthrough_proxy(
-    State((aws_config, client, _, _, _, _, _, _)): State<InterceptorState>,
+    State((aws_config, client, _, _, _, _, _)): State<InterceptorState>,
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
@@ -543,7 +524,7 @@ mod tests {
     use super::*;
     use crate::lifecycle::invocation::processor_service::InvocationProcessorService;
     use crate::{
-        LAMBDA_RUNTIME_SLUG, config::Config, tags::provider::Provider,
+        LAMBDA_RUNTIME_SLUG, appsec, config::Config, tags::provider::Provider,
         traces::propagation::DatadogCompositePropagator,
     };
 
@@ -648,8 +629,6 @@ mod tests {
             invocation_processor_service.run().await;
         });
 
-        // App & API Protection is disabled in the default config, so this
-        // resolves to `None` synchronously (no WAF build is spawned).
         let appsec_processor = appsec::defer_processor(&config);
 
         let proxy_handle = start(
@@ -658,7 +637,6 @@ mod tests {
             appsec_processor,
             propagator,
             config.ext.dsm_consume_enabled,
-            Arc::clone(&config),
         )
         .expect("Failed to start API runtime proxy");
         let https = HttpConnector::new();
