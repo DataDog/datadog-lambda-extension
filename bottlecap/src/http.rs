@@ -22,8 +22,16 @@ pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
             "Unable to parse proxy configuration: {}, no proxy will be used",
             e
         );
-        //TODO this fallback doesn't respect the flush timeout
-        reqwest::Client::new()
+        create_reqwest_client_builder()
+            .ok()
+            .and_then(|builder| {
+                builder
+                    .timeout(Duration::from_secs(config.flush_timeout))
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+                    .ok()
+            })
+            .unwrap_or_default()
     })
 }
 

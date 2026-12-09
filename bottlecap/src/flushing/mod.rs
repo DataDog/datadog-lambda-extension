@@ -11,4 +11,4 @@ mod handles;
 mod service;
 
 pub use handles::{FlushHandles, MetricsRetryBatch};
-pub use service::FlushingService;
+pub use service::{Deadline, FlushingService};

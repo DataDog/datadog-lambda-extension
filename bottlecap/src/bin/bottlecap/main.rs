@@ -38,7 +38,7 @@ use bottlecap::{
         },
     },
     fips::{log_fips_status, prepare_client_provider},
-    flushing::FlushingService,
+    flushing::{Deadline, FlushingService},
     lifecycle::{
         flush_control::{DEFAULT_CONTINUOUS_FLUSH_INTERVAL, FlushControl, FlushDecision},
         invocation::processor_service::{InvocationProcessorHandle, InvocationProcessorService},
@@ -545,6 +545,7 @@ async fn extension_loop_active(
         let proxy_flusher_clone = proxy_flusher.clone();
         let metrics_aggr_handle_clone = metrics_aggregator_handle.clone();
         let dsm_processor_clone = dsm_processor.clone();
+        let api_key_factory_clone = Arc::clone(&api_key_factory);
         // Set by the shutdown task from the SHUTDOWN event, read by the final flush.
         let shutdown_deadline_ms = Arc::new(OnceLock::<u64>::new());
         let shutdown_deadline_ms_flush = Arc::clone(&shutdown_deadline_ms);
@@ -579,6 +580,7 @@ async fn extension_loop_active(
                 metrics_flushers_clone,
                 metrics_aggr_handle_clone,
                 dsm_processor_clone,
+                api_key_factory_clone,
             );
 
             loop {
@@ -591,12 +593,12 @@ async fn extension_loop_active(
                     }
                    () = cancel_token_clone.cancelled() => {
                         debug!("Managed Instance mode: periodic flusher task cancelled, waiting for pending flushes");
-                        let deadline_ms = shutdown_deadline_ms_flush.get().copied();
+                        let deadline = Deadline::Shutdown(shutdown_deadline_ms_flush.get().copied());
                         // Wait for any pending flushes
-                        flushing_service.await_handles(deadline_ms).await;
+                        flushing_service.await_handles(deadline).await;
                         // Final flush to capture any data that accumulated since the last
                         // spawn_non_blocking(). This is our last opportunity to send data.
-                        flushing_service.flush_blocking_final(deadline_ms).await;
+                        flushing_service.flush_blocking_final(deadline).await;
                         break;
                     }
                 }
@@ -758,6 +760,7 @@ async fn extension_loop_active(
         Arc::clone(&metrics_flushers),
         metrics_aggregator_handle.clone(),
         dsm_processor.clone(),
+        Arc::clone(&api_key_factory),
     );
     // Deadline of the last event from `/next`. Blocking flushes must end before it.
     let mut deadline_ms =
@@ -784,13 +787,15 @@ async fn extension_loop_active(
                                 }
                         }
                         _ = race_flush_interval.tick() => {
-                            flushing_service.flush_blocking(deadline_ms).await;
+                            flushing_service.flush_blocking(Deadline::Invoke(deadline_ms)).await;
                             race_flush_interval.reset();
                         }
                     }
                 }
                 // flush
-                flushing_service.flush_blocking(deadline_ms).await;
+                flushing_service
+                    .flush_blocking(Deadline::Invoke(deadline_ms))
+                    .await;
                 race_flush_interval.reset();
                 let next_response =
                     extension::next_event(client, &aws_config.runtime_api, &r.extension_id).await;
@@ -808,7 +813,9 @@ async fn extension_loop_active(
                         }
                     }
                     FlushDecision::Periodic => {
-                        flushing_service.flush_blocking(deadline_ms).await;
+                        flushing_service
+                            .flush_blocking(Deadline::Invoke(deadline_ms))
+                            .await;
                         race_flush_interval.reset();
                     }
                     _ => {
@@ -837,7 +844,7 @@ async fn extension_loop_active(
                         }
                         _ = race_flush_interval.tick() => {
                             if flush_control.flush_strategy == FlushStrategy::Default {
-                                flushing_service.flush_blocking(deadline_ms).await;
+                                flushing_service.flush_blocking(Deadline::Invoke(deadline_ms)).await;
                                 race_flush_interval.reset();
                             }
                         }
@@ -856,8 +863,9 @@ async fn extension_loop_active(
             drop(event_bus_tx);
 
             // `deadline_ms` is the SHUTDOWN event's deadline here.
+            let deadline = Deadline::Shutdown(deadline_ms);
             // Redrive/block on any failed payloads
-            flushing_service.await_handles(deadline_ms).await;
+            flushing_service.await_handles(deadline).await;
             // Wait for the Tombstone from the logs agent to ensure all events are processed
             wait_for_tombstone_event(
                 &mut event_bus,
@@ -882,7 +890,7 @@ async fn extension_loop_active(
             );
 
             // Final flush - this is our last opportunity to send data before shutdown
-            flushing_service.flush_blocking_final(deadline_ms).await;
+            flushing_service.flush_blocking_final(deadline).await;
 
             // Even though we're shutting down, we need to reset the flush interval to prevent any future flushes
             race_flush_interval.reset();
