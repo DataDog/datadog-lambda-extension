@@ -311,3 +311,100 @@ async fn backend_owned_stats_rescues_errored_sampled_out_trace() {
         s.intake.summary()
     );
 }
+
+/// Whether a trace request carrying `trace_id` with the test API key got `status`.
+fn trace_request(r: &IntakeRequest, trace_id: u64, status: u16) -> bool {
+    r.path.contains(TRACES_PATH)
+        && r.status == status
+        && r.api_key() == Some(TEST_API_KEY)
+        && r.trace_ids().unwrap().contains(&trace_id)
+}
+
+/// Trace redrive. A payload the intake fails with a transient 503 is redriven
+/// once the fault clears; a payload it accepted is not sent again; a payload it
+/// rejected with a 403 is dropped, not redriven.
+///
+/// Managed Instance mode flushes in the background and redrives the failed
+/// payloads of finished flushes at SHUTDOWN. It starts a flush only when every
+/// earlier one has finished, so a probe trace posted after a faulted request
+/// arrives proves that the flush holding the faulted payload is done. The fault
+/// changes only after that, so every attempt of a faulted payload gets it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn transient_trace_failure_is_redriven_and_accepted_trace_is_not_resent() {
+    const ACCEPTED: u64 = 1;
+    const TRANSIENT: u64 = 2;
+    const FORBIDDEN: u64 = 3;
+    // Probes are not checked: the fault changes while they are in flight.
+    const PROBE_503: u64 = 4;
+    const PROBE_403: u64 = 5;
+
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s
+        .bottlecap()
+        .managed_instance()
+        .flush_strategy("continuously,100")
+        .spawn();
+    assert!(
+        s.api.wait_for_next_calls(1, bc.startup_deadline()).await,
+        "no /next poll. {}",
+        bc.log_tail(40)
+    );
+
+    // Post `trace_id`, then wait for a trace request with it that got `status`.
+    let send = |trace_id: u64, status: u16| {
+        let s = &s;
+        async move {
+            let flush_by = Instant::now() + secs(10);
+            post_trace(msgpack_trace(trace_id, 0), STARTUP_BUDGET)
+                .await
+                .unwrap();
+            s.intake
+                .wait_for(1, |r| trace_request(r, trace_id, status), flush_by)
+                .await
+        }
+    };
+
+    let accepted = send(ACCEPTED, 202).await;
+    s.intake.set_path_mode(TRACES_PATH, FaultMode::Status(503));
+    let transient = send(TRANSIENT, 503).await;
+    let probe_503 = send(PROBE_503, 503).await;
+    s.intake.set_path_mode(TRACES_PATH, FaultMode::Status(403));
+    let forbidden = send(FORBIDDEN, 403).await;
+    let probe_403 = send(PROBE_403, 403).await;
+    s.intake.clear_path_mode(TRACES_PATH);
+
+    s.shutdown_cleanly(&mut bc).await;
+    let summary = format!("Intake:\n{}\n{}", s.intake.summary(), bc.log_tail(40));
+    assert!(accepted, "trace {ACCEPTED} was not accepted. {summary}");
+    assert!(transient, "trace {TRANSIENT} never got the 503. {summary}");
+    assert!(forbidden, "trace {FORBIDDEN} never got the 403. {summary}");
+    assert!(
+        probe_503 && probe_403,
+        "a probe trace never reached the intake. {summary}"
+    );
+
+    let requests = s.intake.requests();
+    let redriven = requests.iter().any(|r| trace_request(r, TRANSIENT, 202));
+    assert!(
+        redriven,
+        "trace {TRANSIENT} failed with a 503 and was not redelivered after the fault cleared. {summary}"
+    );
+    let accepted_sends = requests
+        .iter()
+        .filter(|r| r.path.contains(TRACES_PATH) && r.trace_ids().unwrap().contains(&ACCEPTED))
+        .count();
+    assert_eq!(
+        accepted_sends, 1,
+        "trace {ACCEPTED} was accepted and must be sent once. {summary}"
+    );
+    let forbidden_redriven = requests.iter().any(|r| {
+        r.path.contains(TRACES_PATH)
+            && r.status != 403
+            && r.trace_ids().unwrap().contains(&FORBIDDEN)
+    });
+    assert!(
+        !forbidden_redriven,
+        "trace {FORBIDDEN} got a permanent 403 and was redriven. {summary}"
+    );
+}
