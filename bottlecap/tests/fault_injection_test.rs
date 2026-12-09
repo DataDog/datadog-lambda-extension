@@ -38,6 +38,11 @@ fn decoded_root_span(request: &IntakeRequest, trace_id: u64) -> pb::Span {
         .expect("the trace must reach the intake")
 }
 
+/// The size of `message` as a JSON string, without its quotes.
+fn escaped_size(message: &str) -> usize {
+    serde_json::to_string(message).unwrap().len() - 2
+}
+
 /// The function log [`end_invocation_and_wait`] sends for `request_id`.
 fn log_text(request_id: &str) -> String {
     format!("log for {request_id}")
@@ -312,14 +317,14 @@ async fn backend_owned_stats_rescues_errored_sampled_out_trace() {
     );
 }
 
-/// A log line over the 1 MiB cap, whole or rebuilt from the pieces Lambda cuts it into, is
+/// A log line over the 900 KB cap, whole or rebuilt from the pieces Lambda cuts it into, is
 /// sent truncated with the Agent's marker, and the logs after it still reach the intake.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
 async fn oversized_log_is_truncated_and_later_logs_flow() {
     use fixtures::telemetry;
     const BIG: usize = 3_500_000; // under the listener's 4 MiB body limit
-    const CAP: usize = 1_024 * 1_024;
+    const CAP: usize = 900_000; // JSON-escaped size, marker included
     const MARKER: &str = "...TRUNCATED...";
 
     // A debug build rebuilds and serializes the big records slowly under load.
@@ -384,13 +389,13 @@ async fn oversized_log_is_truncated_and_later_logs_flow() {
         "want the text and the stitched JSON log truncated"
     );
     assert!(
-        truncated.iter().all(|m| m.len() == CAP),
-        "a truncated log is not 1 MiB"
+        truncated.iter().all(|m| escaped_size(m) == CAP),
+        "a truncated log is not {CAP} bytes escaped"
     );
     assert!(truncated[0].starts_with("ttt") && truncated[1].starts_with("{\"k\":\"jjj"));
     assert!(
-        messages.iter().all(|m| m.len() <= CAP),
-        "a log over 1 MiB reached the intake"
+        messages.iter().all(|m| escaped_size(m) <= CAP),
+        "a log over {CAP} bytes escaped reached the intake"
     );
 }
 
@@ -434,6 +439,20 @@ async fn log_escaped_past_the_payload_limit_does_not_block_later_logs() {
             deadline,
         )
         .await;
+    let big_sizes: Vec<usize> = s
+        .intake
+        .requests_to(LOGS_PATH)
+        .iter()
+        .filter(|r| r.api_key() == Some(TEST_API_KEY))
+        .flat_map(|r| {
+            let logs: Vec<serde_json::Value> =
+                serde_json::from_str(&r.body_text().unwrap()).unwrap();
+            logs.into_iter()
+                .filter_map(|l| l["message"]["message"].as_str().map(escaped_size))
+                .filter(|&size| size > 1_000)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     s.shutdown_cleanly(&mut bc).await;
 
     assert!(
@@ -446,5 +465,9 @@ async fn log_escaped_past_the_payload_limit_does_not_block_later_logs() {
         "the log after the oversized one never reached the intake. Intake:\n{}\n{}",
         s.intake.summary(),
         bc.log_tail(40)
+    );
+    assert!(
+        big_sizes.len() == 1 && big_sizes[0] <= 900_000,
+        "want the big log once, truncated to 900000 bytes escaped: {big_sizes:?}"
     );
 }

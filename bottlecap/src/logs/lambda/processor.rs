@@ -705,12 +705,14 @@ impl LambdaProcessor {
 
     /// Processes a log, applies filtering rules, serializes it, and queues it for aggregation
     fn process_and_queue_log(&mut self, mut log: IntakeLog) {
+        if !self.logs_enabled {
+            return;
+        }
+        // Before the rules, like the Datadog Agent.
         if truncate_message(&mut log.message.message) {
             self.truncated_logs += 1;
         }
-        let should_send_log = self.logs_enabled
-            && LambdaProcessor::apply_rules(&self.rules, &mut log.message.message);
-        if should_send_log {
+        if LambdaProcessor::apply_rules(&self.rules, &mut log.message.message) {
             self.queue_log_after_rules(log);
         }
     }
@@ -891,14 +893,38 @@ impl LambdaProcessor {
     }
 }
 
-/// Caps `message` at `MAX_LOG_SIZE_BYTES`, ending it with `TRUNCATED_FLAG` like the Datadog
-/// Agent does. A longer log could not fit in a payload and would block the queue.
+/// Bytes that `b` takes in a JSON string, as `serde_json` escapes it.
+fn escaped_len(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+        0x00..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+/// Caps the JSON-escaped size of `message` at `MAX_LOG_SIZE_BYTES`, ending it with
+/// `TRUNCATED_FLAG` like the Datadog Agent. The rest of the message is discarded.
 fn truncate_message(message: &mut String) -> bool {
-    if message.len() <= constants::MAX_LOG_SIZE_BYTES {
+    // Each byte escapes to at most 6 bytes.
+    if message.len() * 6 <= constants::MAX_LOG_SIZE_BYTES {
         return false;
     }
-    let end = message
-        .floor_char_boundary(constants::MAX_LOG_SIZE_BYTES - constants::TRUNCATED_FLAG.len());
+    let budget = constants::MAX_LOG_SIZE_BYTES - constants::TRUNCATED_FLAG.len();
+    let mut escaped = 0;
+    // Length of the longest prefix that fits in `budget` with the marker.
+    let mut cut = 0;
+    for (i, b) in message.bytes().enumerate() {
+        escaped += escaped_len(b);
+        if escaped <= budget {
+            cut = i + 1;
+        } else if escaped > constants::MAX_LOG_SIZE_BYTES {
+            break;
+        }
+    }
+    if escaped <= constants::MAX_LOG_SIZE_BYTES {
+        return false;
+    }
+    let end = message.floor_char_boundary(cut);
     message.truncate(end);
     message.push_str(constants::TRUNCATED_FLAG);
     true
@@ -2941,11 +2967,21 @@ mod tests {
         }
     }
 
+    /// The size of `message` as a JSON string, without its quotes.
+    fn escaped_size(message: &str) -> usize {
+        serde_json::to_string(message).unwrap().len() - 2
+    }
+
     #[test]
     fn test_truncate_message() {
         let mut short = "a".repeat(constants::MAX_LOG_SIZE_BYTES);
         assert!(!truncate_message(&mut short));
         assert_eq!(short.len(), constants::MAX_LOG_SIZE_BYTES);
+
+        let mut long = "a".repeat(constants::MAX_LOG_SIZE_BYTES + 1);
+        assert!(truncate_message(&mut long));
+        assert_eq!(long.len(), constants::MAX_LOG_SIZE_BYTES);
+        assert!(long.ends_with(constants::TRUNCATED_FLAG));
 
         // A multi-byte character across the cut is not split.
         let mut long = "é".repeat(constants::MAX_LOG_SIZE_BYTES);
@@ -2957,6 +2993,40 @@ mod tests {
                 .chars()
                 .all(|c| c == 'é')
         );
+    }
+
+    /// The cap is on the escaped size: quotes take 2 bytes and most control characters 6.
+    #[test]
+    fn test_truncate_message_counts_escaping() {
+        for unit in ["\"", "\\", "\n", "\u{1}", "a\"\u{1f}é"] {
+            let raw_fit = constants::MAX_LOG_SIZE_BYTES / escaped_size(unit) * unit.len();
+            let mut fits = unit.repeat(raw_fit / unit.len());
+            assert!(!truncate_message(&mut fits), "{unit:?} fits");
+
+            let mut long = unit.repeat(raw_fit / unit.len() + 1);
+            assert!(truncate_message(&mut long), "{unit:?} is truncated");
+            assert!(long.ends_with(constants::TRUNCATED_FLAG));
+            let size = escaped_size(&long);
+            assert!(size <= constants::MAX_LOG_SIZE_BYTES, "{unit:?}: {size}");
+            assert!(size > constants::MAX_LOG_SIZE_BYTES - 6, "{unit:?}: {size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_process_does_not_count_disabled_logs() {
+        let mut processor = make_processor_for_durable_arn_tests();
+        processor.logs_enabled = false;
+        processor.invocation_context.request_id = "req-abc".to_string();
+        let (aggregator_service, aggregator_handle) = AggregatorService::default();
+        tokio::spawn(async move { aggregator_service.run().await });
+
+        let event = TelemetryEvent {
+            time: Utc.with_ymd_and_hms(2023, 1, 7, 3, 23, 47).unwrap(),
+            record: TelemetryRecord::Function(Value::String("a".repeat(2 * 1_024 * 1_024))),
+        };
+        processor.process(event, &aggregator_handle).await;
+        assert_eq!(processor.truncated_logs, 0);
+        assert!(aggregator_handle.get_batches().await.unwrap().is_empty());
     }
 
     #[tokio::test]

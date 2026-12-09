@@ -86,44 +86,52 @@ impl AggregatorService {
         debug!("Logs aggregator service started");
 
         while let Some(command) = self.rx.recv().await {
-            match command {
-                AggregatorCommand::InsertBatch(logs) => {
-                    self.aggregator.add_batch(logs);
-                }
-                AggregatorCommand::CountTruncated(count) => {
-                    self.truncated += count;
-                }
-                AggregatorCommand::GetBatches(response_tx) => {
-                    let mut batches = Vec::new();
-                    let mut current_batch = self.aggregator.get_batch();
-                    while !current_batch.is_empty() {
-                        batches.push(current_batch);
-                        current_batch = self.aggregator.get_batch();
-                    }
-                    self.report_oversized();
-                    if response_tx.send(batches).is_err() {
-                        error!("Failed to send logs flush response - receiver dropped");
-                    }
-                }
-                AggregatorCommand::Shutdown => {
-                    debug!("Logs aggregator service shutting down");
-                    break;
-                }
+            if !self.handle_command(command) {
+                debug!("Logs aggregator service shutting down");
+                break;
             }
         }
     }
 
-    /// Logs one summary line for the logs truncated or dropped since the last flush.
-    /// Counted instead of logged per item: the extension ingests its own logs.
-    fn report_oversized(&mut self) {
+    /// Applies one command. Returns `false` on `Shutdown`.
+    fn handle_command(&mut self, command: AggregatorCommand) -> bool {
+        match command {
+            AggregatorCommand::InsertBatch(logs) => {
+                self.aggregator.add_batch(logs);
+            }
+            AggregatorCommand::CountTruncated(count) => {
+                self.truncated += count;
+            }
+            AggregatorCommand::GetBatches(response_tx) => {
+                let mut batches = Vec::new();
+                let mut current_batch = self.aggregator.get_batch();
+                while !current_batch.is_empty() {
+                    batches.push(current_batch);
+                    current_batch = self.aggregator.get_batch();
+                }
+                self.report_oversized();
+                if response_tx.send(batches).is_err() {
+                    error!("Failed to send logs flush response - receiver dropped");
+                }
+            }
+            AggregatorCommand::Shutdown => return false,
+        }
+        true
+    }
+
+    /// Logs one summary line for the logs truncated or dropped since the last flush, and
+    /// resets both counts. Counted instead of logged per item: the extension ingests its own
+    /// logs. Returns `(truncated, dropped)`.
+    fn report_oversized(&mut self) -> (usize, usize) {
         let truncated = std::mem::take(&mut self.truncated);
         let dropped = self.aggregator.take_dropped();
         if truncated > 0 || dropped > 0 {
             warn!(
-                "LOGS | Truncated {truncated} logs over {} bytes, dropped {dropped} logs too large for any payload",
+                "LOGS | Since the last flush: truncated {truncated} logs to {} bytes, dropped {dropped} logs too large for any payload. The counts can include the same log.",
                 constants::MAX_LOG_SIZE_BYTES
             );
         }
+        (truncated, dropped)
     }
 }
 
@@ -192,5 +200,22 @@ mod tests {
         assert_eq!(batches, vec![br#"["after"]"#.to_vec()]);
         assert!(handle.get_batches().await.unwrap().is_empty());
         handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_report_oversized_counts_and_resets() {
+        let (mut service, handle) = AggregatorService::new(10, 64);
+        handle.count_truncated(2).unwrap();
+        handle.count_truncated(1).unwrap();
+        handle
+            .insert_batch(vec![format!("\"{}\"", "a".repeat(100))])
+            .unwrap();
+        while let Ok(command) = service.rx.try_recv() {
+            assert!(service.handle_command(command));
+        }
+        assert!(service.aggregator.get_batch().is_empty());
+
+        assert_eq!(service.report_oversized(), (3, 1));
+        assert_eq!(service.report_oversized(), (0, 0));
     }
 }
