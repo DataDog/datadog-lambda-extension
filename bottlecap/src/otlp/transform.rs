@@ -189,8 +189,15 @@ pub fn get_otel_attribute_value_as_string_from_resource_or_span(
 
 #[must_use]
 pub fn otel_trace_id_to_dd_id(trace_id: &[u8]) -> (u64, u64) {
-    let lower_order_bits = u64::from_be_bytes(trace_id[8..16].try_into().unwrap_or_default());
-    let higher_order_bits = u64::from_be_bytes(trace_id[0..8].try_into().unwrap_or_default());
+    // A malformed (short) id maps to 0, like `otel_span_id_to_u64`.
+    let bits = |range| {
+        trace_id
+            .get(range)
+            .and_then(|b: &[u8]| b.try_into().ok())
+            .map_or(0, u64::from_be_bytes)
+    };
+    let lower_order_bits = bits(8..16);
+    let higher_order_bits = bits(0..8);
 
     (lower_order_bits, higher_order_bits)
 }
@@ -1214,6 +1221,16 @@ mod tests {
     use super::*;
     use opentelemetry_proto::tonic::common::v1::any_value::Value;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue, KeyValueList};
+
+    #[test]
+    fn test_otel_trace_id_to_dd_id_short_id_does_not_panic() {
+        assert_eq!(otel_trace_id_to_dd_id(&[]), (0, 0));
+        assert_eq!(otel_trace_id_to_dd_id(&[1; 8]), (0, 0x0101_0101_0101_0101));
+        let mut id = [0u8; 16];
+        id[7] = 2;
+        id[15] = 1;
+        assert_eq!(otel_trace_id_to_dd_id(&id), (1, 2));
+    }
 
     #[test]
     fn test_otel_value_to_string_string_value() {

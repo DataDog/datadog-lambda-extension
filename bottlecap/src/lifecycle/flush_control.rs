@@ -53,7 +53,9 @@ impl FlushControl {
             FlushStrategy::Periodically(p)
             | FlushStrategy::EndPeriodically(p)
             | FlushStrategy::Continuously(p) => {
-                let mut i = tokio::time::interval(tokio::time::Duration::from_millis(p.interval));
+                // `tokio::time::interval` panics on a zero period.
+                let mut i =
+                    tokio::time::interval(tokio::time::Duration::from_millis(p.interval.max(1)));
                 i.set_missed_tick_behavior(Skip);
                 i
             }
@@ -210,5 +212,17 @@ mod tests {
             flush_control.get_flush_interval().period().as_millis(),
             tokio::time::Duration::from_millis(FIFTEEN_MINUTES).as_millis()
         );
+    }
+
+    #[tokio::test]
+    async fn get_flush_interval_zero_does_not_panic() {
+        for strategy in [
+            FlushStrategy::Periodically(PeriodicStrategy { interval: 0 }),
+            FlushStrategy::EndPeriodically(PeriodicStrategy { interval: 0 }),
+            FlushStrategy::Continuously(PeriodicStrategy { interval: 0 }),
+        ] {
+            let flush_control = FlushControl::new(strategy, 60);
+            assert_eq!(flush_control.get_flush_interval().period().as_millis(), 1);
+        }
     }
 }

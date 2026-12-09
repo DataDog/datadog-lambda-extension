@@ -54,10 +54,16 @@ impl Flusher {
         self.headers
             .get_or_init(move || async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    "DD-API-KEY",
-                    api_key.parse().expect("Failed to parse API key header"),
-                );
+                match api_key.parse() {
+                    Ok(value) => {
+                        headers.insert("DD-API-KEY", value);
+                    }
+                    Err(e) => {
+                        error!(
+                            "PROXY_FLUSHER | API key is not a valid header value, omitting it: {e}"
+                        );
+                    }
+                }
                 let additional_tags = format!(
                     "_dd.origin:lambda;functionname:{}",
                     self.tags_provider
@@ -216,5 +222,38 @@ impl Flusher {
         }
 
         Some(failed_requests)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use dogstatsd::api_key::ApiKeyFactory;
+    use tokio::sync::Mutex;
+
+    use crate::config::Config;
+    use crate::tags::provider::Provider;
+    use crate::traces::proxy_aggregator::Aggregator;
+    use crate::traces::proxy_flusher::Flusher;
+
+    #[tokio::test]
+    async fn get_headers_omits_invalid_api_key() {
+        let config = Arc::new(Config::default());
+        let tags_provider = Arc::new(Provider::new(
+            Arc::clone(&config),
+            "lambda".to_string(),
+            &HashMap::new(),
+        ));
+        let flusher = Flusher::new(
+            Arc::new(ApiKeyFactory::new("unused")),
+            Arc::new(Mutex::new(Aggregator::default())),
+            tags_provider,
+            config,
+            reqwest::Client::new(),
+        );
+        let headers = flusher.get_headers("api-key\r\n").await;
+        assert!(headers.get("DD-API-KEY").is_none());
     }
 }

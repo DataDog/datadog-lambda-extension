@@ -172,10 +172,14 @@ impl Flusher {
         self.headers
             .get_or_init(move || async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    "DD-API-KEY",
-                    api_key.parse().expect("failed to parse header"),
-                );
+                match api_key.parse() {
+                    Ok(value) => {
+                        headers.insert("DD-API-KEY", value);
+                    }
+                    Err(e) => {
+                        error!("LOGS | API key is not a valid header value, omitting it: {e}");
+                    }
+                }
                 if !self.config.observability_pipelines_worker_logs_enabled {
                     headers.insert(
                         "DD-PROTOCOL",
@@ -338,6 +342,19 @@ mod tests {
             .post(server.url("/api/v2/logs"))
             .timeout(timeout)
             .body("test")
+    }
+
+    #[tokio::test]
+    async fn get_headers_omits_invalid_api_key() {
+        let flusher = Flusher::new(
+            Arc::new(ApiKeyFactory::new("unused")),
+            "https://http-intake.logs.datadoghq.com".to_string(),
+            Arc::new(config::Config::default()),
+            reqwest::Client::new(),
+        );
+        let headers = flusher.get_headers("api-key\r\n").await;
+        assert!(headers.get("DD-API-KEY").is_none());
+        assert!(headers.get("Content-Type").is_some());
     }
 
     #[tokio::test]

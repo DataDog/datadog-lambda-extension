@@ -113,7 +113,7 @@ pub fn build_trace_agent(
 ) -> (trace_agent::TraceAgent, TraceAgentPipeline) {
     // Build one shared hyper-based HTTP client for trace and stats flushing.
     // This client type is required by libdd_trace_utils for SendData::send().
-    let trace_http_client = trace_http_client::create_client(
+    let trace_http_client = trace_http_client::create_client_or_fallback(
         config.proxy_https.as_ref(),
         config.tls_cert_file.as_ref(),
         config.skip_ssl_validation,

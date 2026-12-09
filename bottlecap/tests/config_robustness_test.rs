@@ -98,3 +98,29 @@ one_wrong_field_costs_only_itself!(
     "1"
 );
 one_wrong_field_costs_only_itself!(wrong_type_log_level, "DD_LOG_LEVEL", "[a]");
+
+/// An invalid `DD_SITE` with no metrics URL override: the site falls back to
+/// the default instead of a panic at INIT.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn invalid_site_does_not_crash_init() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s
+        .bottlecap()
+        .remove_env("DD_DD_URL")
+        .remove_env("DD_URL")
+        .env("DD_SITE", "datadoghq.com/bad path")
+        .spawn();
+    let deadline = s
+        .invoke("req-1", INVOKE_DEADLINE, 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    assert!(
+        s.api.wait_for_next_calls(2, deadline).await,
+        "no second /next within the {INVOKE_DEADLINE:?} invoke deadline. {}",
+        bc.log_tail(40)
+    );
+    s.shutdown_cleanly(&mut bc).await;
+}

@@ -481,7 +481,8 @@ async fn extension_loop_active(
         &invocation_processor_handle,
         appsec_processor.as_ref(),
         Arc::clone(&propagator),
-    );
+    )
+    .await;
 
     let lifecycle_listener =
         LifecycleListener::new(invocation_processor_handle.clone(), Arc::clone(&propagator));
@@ -1293,31 +1294,19 @@ fn start_metrics_flushers(
 ) -> Vec<MetricsFlusher> {
     let mut flushers = Vec::new();
 
-    let metrics_intake_url = if !config.dd_url.is_empty() {
-        let dd_dd_url = DdDdUrl::new(config.dd_url.clone()).expect("can't parse DD_DD_URL");
-
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(dd_dd_url));
-        MetricsIntakeUrlPrefix::new(None, prefix_override)
-    } else if !config.url.is_empty() {
-        let dd_url = DdUrl::new(config.url.clone()).expect("can't parse DD_URL");
-
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(Some(dd_url), None);
-        MetricsIntakeUrlPrefix::new(None, prefix_override)
-    } else {
-        // use site
-        let metrics_site = MetricsSite::new(config.site.clone()).expect("can't parse site");
-        MetricsIntakeUrlPrefix::new(Some(metrics_site), None)
-    };
-
-    let flusher_config = MetricsFlusherConfig {
-        api_key_factory,
-        aggregator_handle: metrics_aggr_handle.clone(),
-        metrics_intake_url_prefix: metrics_intake_url.expect("can't parse site or override"),
-        client: client.clone(),
-        retry_strategy: DsdRetryStrategy::Immediate(3),
-        compression_level: config.metrics_config_compression_level,
-    };
-    flushers.push(MetricsFlusher::new(flusher_config));
+    match metrics_intake_url_prefix(config) {
+        Ok(metrics_intake_url_prefix) => {
+            flushers.push(MetricsFlusher::new(MetricsFlusherConfig {
+                api_key_factory,
+                aggregator_handle: metrics_aggr_handle.clone(),
+                metrics_intake_url_prefix,
+                client: client.clone(),
+                retry_strategy: DsdRetryStrategy::Immediate(3),
+                compression_level: config.metrics_config_compression_level,
+            }));
+        }
+        Err(e) => error!("Skipping the metrics flusher: {e}"),
+    }
 
     for (endpoint_url, api_keys) in &config.additional_endpoints {
         let dd_url = match DdUrl::new(endpoint_url.clone()) {
@@ -1351,6 +1340,28 @@ fn start_metrics_flushers(
     flushers
 }
 
+/// Uses `DD_DD_URL`, else `DD_URL`, else the site. An invalid URL falls back to the site.
+fn metrics_intake_url_prefix(
+    config: &Config,
+) -> Result<MetricsIntakeUrlPrefix, dogstatsd::datadog::MissingIntakeUrlError> {
+    let prefix_override = if !config.dd_url.is_empty() {
+        DdDdUrl::new(config.dd_url.clone())
+            .inspect_err(|e| error!("Invalid DD_DD_URL: {e}, using the site for metrics"))
+            .ok()
+            .and_then(|url| MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(url)))
+    } else if !config.url.is_empty() {
+        DdUrl::new(config.url.clone())
+            .inspect_err(|e| error!("Invalid DD_URL: {e}, using the site for metrics"))
+            .ok()
+            .and_then(|url| MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None))
+    } else {
+        None
+    };
+    // `get_config` already replaced an invalid site with the default.
+    let site = MetricsSite::new(config.site.clone()).ok();
+    MetricsIntakeUrlPrefix::new(site, prefix_override)
+}
+
 async fn setup_telemetry_client(
     client: &Client,
     extension_id: &str,
@@ -1362,21 +1373,18 @@ async fn setup_telemetry_client(
     let listener = TelemetryListener::new(EXTENSION_HOST_IP, TELEMETRY_PORT, logs_tx);
 
     let cancel_token = listener.cancel_token();
-    match listener.start() {
-        Ok(()) => {
-            // Drop the listener, so its `logs_tx` doesn't keep the logs agent's channel open
-            drop(listener);
-        }
-        Err(e) => {
-            error!("Error starting telemetry listener: {e:?}");
-        }
-    }
+    let port = listener
+        .start()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to start telemetry listener: {e:?}"))?;
+    // Drop the listener, so its `logs_tx` doesn't keep the logs agent's channel open
+    drop(listener);
 
     telemetry::subscribe(
         client,
         runtime_api,
         extension_id,
-        TELEMETRY_PORT,
+        port,
         logs_enabled,
         managed_instance_mode,
     )
@@ -1420,7 +1428,7 @@ fn start_otlp_agent(
     Some(cancel_token)
 }
 
-fn start_api_runtime_proxy(
+async fn start_api_runtime_proxy(
     config: &Arc<Config>,
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: &InvocationProcessorHandle,
@@ -1440,6 +1448,10 @@ fn start_api_runtime_proxy(
         propagator,
         config.ext.dsm_consume_enabled,
     )
+    .await
+    .inspect_err(|e| {
+        error!("PROXY | Failed to start the API runtime proxy, running without it: {e}");
+    })
     .ok()
 }
 
@@ -1488,5 +1500,90 @@ mod dsm_config_tests {
     #[test]
     fn falls_back_to_aws_lambda_when_unset() {
         assert_eq!(resolve_dsm_service(None, None), "aws.lambda");
+    }
+}
+
+#[cfg(test)]
+mod metrics_intake_url_tests {
+    use crate::{Config, metrics_intake_url_prefix};
+
+    fn prefix(config: &Config) -> String {
+        metrics_intake_url_prefix(config)
+            .expect("metrics intake url")
+            .to_string()
+    }
+
+    #[test]
+    fn invalid_dd_dd_url_falls_back_to_site() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            dd_url: "https://bad host".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config), "https://api.datadoghq.eu");
+    }
+
+    #[test]
+    fn invalid_dd_url_falls_back_to_site() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            url: "not a url".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config), "https://api.datadoghq.eu");
+    }
+
+    #[test]
+    fn valid_dd_dd_url_wins_over_site() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            dd_url: "https://custom.example.com".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config), "https://custom.example.com");
+    }
+}
+
+#[cfg(test)]
+mod telemetry_setup_tests {
+    use crate::setup_telemetry_client;
+    use bottlecap::extension::telemetry::TELEMETRY_PORT;
+    use httpmock::prelude::*;
+
+    #[tokio::test]
+    async fn subscribes_with_fallback_port_when_telemetry_port_is_taken() {
+        // Hold the port. If another process holds it already, it is taken all the same.
+        let _held = std::net::TcpListener::bind(("0.0.0.0", TELEMETRY_PORT));
+        let server = MockServer::start_async().await;
+        let default_port = server
+            .mock_async(|when, then| {
+                when.method(PUT)
+                    .path("/2022-07-01/telemetry")
+                    .body_contains(format!("sandbox:{TELEMETRY_PORT}/"));
+                then.status(500);
+            })
+            .await;
+        let fallback_port = server
+            .mock_async(|when, then| {
+                when.method(PUT).path("/2022-07-01/telemetry");
+                then.status(200);
+            })
+            .await;
+        let (logs_tx, _logs_rx) = tokio::sync::mpsc::channel(1);
+
+        let cancel_token = setup_telemetry_client(
+            &reqwest::Client::new(),
+            "extension-id",
+            &server.address().to_string(),
+            logs_tx,
+            true,
+            false,
+        )
+        .await
+        .expect("setup should fall back, not fail");
+
+        default_port.assert_hits_async(0).await;
+        fallback_port.assert_hits_async(1).await;
+        cancel_token.cancel();
     }
 }

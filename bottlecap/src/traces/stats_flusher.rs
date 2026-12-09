@@ -26,7 +26,7 @@ pub struct StatsFlusher {
     aggregator: Arc<Mutex<StatsAggregator>>,
     config: Arc<config::Config>,
     api_key_factory: Arc<ApiKeyFactory>,
-    stats_url: String,
+    stats_url: Option<hyper::Uri>,
     endpoint: OnceCell<Endpoint>,
     http_client: HttpClient,
 }
@@ -40,6 +40,11 @@ impl StatsFlusher {
         http_client: HttpClient,
         stats_url: String,
     ) -> Self {
+        let stats_url = hyper::Uri::from_str(&stats_url)
+            .inspect_err(|e| {
+                error!("STATS | Invalid stats URL {stats_url:?}: {e}, stats will not be sent");
+            })
+            .ok();
         StatsFlusher {
             aggregator,
             config,
@@ -57,6 +62,9 @@ impl StatsFlusher {
         &self,
         stats: Vec<pb::ClientStatsPayload>,
     ) -> Option<Vec<pb::ClientStatsPayload>> {
+        let Some(stats_url) = &self.stats_url else {
+            return None;
+        };
         if stats.is_empty() {
             return None;
         }
@@ -73,8 +81,7 @@ impl StatsFlusher {
             .get_or_init({
                 move || async move {
                     Endpoint {
-                        url: hyper::Uri::from_str(&self.stats_url)
-                            .expect("can't make URI from stats url, exiting"),
+                        url: stats_url.clone(),
                         api_key: Some(api_key_clone.into()),
                         timeout_ms: self.config.flush_timeout * S_TO_MS,
                         test_token: None,
@@ -592,6 +599,28 @@ mod tests {
             format!("{}/api/v0.2/stats", server.url("")),
         );
         flusher.send(vec![pb::ClientStatsPayload::default()]).await
+    }
+
+    #[tokio::test]
+    async fn send_with_invalid_stats_url_does_not_panic() {
+        let client = create_client(None, None, false).expect("client should build");
+        let config = Arc::new(Config::default());
+        let aggregator = Arc::new(Mutex::new(StatsAggregator::new_with_concentrator(
+            StatsConcentratorService::new(Arc::clone(&config)).1,
+        )));
+        let flusher = StatsFlusher::new(
+            Arc::new(ApiKeyFactory::new("test-api-key")),
+            aggregator,
+            config,
+            client,
+            "https://bad host/api/v0.2/stats".to_string(),
+        );
+        assert!(
+            flusher
+                .send(vec![pb::ClientStatsPayload::default()])
+                .await
+                .is_none()
+        );
     }
 
     /// Regression: a permanent status must not be returned for redrive, even

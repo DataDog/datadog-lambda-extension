@@ -42,7 +42,43 @@ pub fn get_config(config_directory: &Path) -> Config {
         config.ext.apm_error_tps = Some(tps);
     }
     config.ext.apply_experimental_features_gate();
+    sanitize_intake_urls(&mut config);
     config
+}
+
+const DEFAULT_SITE: &str = "datadoghq.com";
+
+/// Replaces a site or APM URL that would fail to parse later with the default,
+/// so a bad value costs one error log instead of a panic.
+fn sanitize_intake_urls(config: &mut Config) {
+    use libdd_trace_utils::config_utils::trace_intake_url;
+    use std::str::FromStr;
+
+    let raw_site = config.site.clone();
+    let mut site = raw_site.trim();
+    if dogstatsd::datadog::Site::new(site.to_string()).is_err() {
+        tracing::error!("Invalid site {raw_site:?}, using {DEFAULT_SITE}");
+        site = DEFAULT_SITE;
+    }
+    if site != raw_site {
+        // The upstream loader derives these from the raw site when they are not set.
+        if config.logs_config_logs_dd_url == format!("https://http-intake.logs.{raw_site}") {
+            config.logs_config_logs_dd_url = format!("https://http-intake.logs.{site}");
+        }
+        if config.apm_dd_url == trace_intake_url(&raw_site) {
+            config.apm_dd_url = trace_intake_url(site);
+        }
+        config.site = site.to_string();
+    }
+
+    if hyper::Uri::from_str(&config.apm_dd_url).is_err() {
+        tracing::error!(
+            "Invalid APM URL {:?}, using the URL for site {}",
+            config.apm_dd_url,
+            config.site
+        );
+        config.apm_dd_url = trace_intake_url(&config.site);
+    }
 }
 // ---------------------------------------------------------------------------
 // LambdaConfig — bottlecap's `ConfigExtension` for the shared
@@ -510,6 +546,53 @@ mod lambda_config_tests {
             Ok(())
         });
         result.unwrap()
+    }
+
+    #[test]
+    fn invalid_site_falls_back_to_default() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", "datadoghq.com/bad path");
+            Ok(())
+        });
+        assert_eq!(config.site, "datadoghq.com");
+        assert_eq!(
+            config.apm_dd_url,
+            "https://trace.agent.datadoghq.com/api/v0.2/traces"
+        );
+        assert_eq!(
+            config.logs_config_logs_dd_url,
+            "https://http-intake.logs.datadoghq.com"
+        );
+    }
+
+    #[test]
+    fn site_is_trimmed() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", " datadoghq.eu\n");
+            Ok(())
+        });
+        assert_eq!(config.site, "datadoghq.eu");
+        assert_eq!(
+            config.apm_dd_url,
+            "https://trace.agent.datadoghq.eu/api/v0.2/traces"
+        );
+        assert_eq!(
+            config.logs_config_logs_dd_url,
+            "https://http-intake.logs.datadoghq.eu"
+        );
+    }
+
+    #[test]
+    fn invalid_apm_dd_url_falls_back_to_site() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", "datadoghq.eu");
+            jail.set_env("DD_APM_DD_URL", "https://bad host");
+            Ok(())
+        });
+        assert_eq!(
+            config.apm_dd_url,
+            "https://trace.agent.datadoghq.eu/api/v0.2/traces"
+        );
     }
 
     #[test]

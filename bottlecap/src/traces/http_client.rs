@@ -24,7 +24,7 @@ use std::io::BufReader;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio_rustls::TlsConnector;
-use tracing::debug;
+use tracing::{debug, error};
 
 type InnerClient = GenericHttpClient<
     TunnelConnector<hyper_http_proxy::ProxyConnector<libdd_common::connector::Connector>>,
@@ -308,6 +308,19 @@ pub fn create_client(
         skip_ssl_validation,
         webpki_roots::TLS_SERVER_ROOTS,
     )
+}
+
+/// [`create_client`], but a bad proxy or certificate falls back to a client without them,
+/// so a config error costs one error log instead of the trace pipeline.
+pub fn create_client_or_fallback(
+    proxy_https: Option<&String>,
+    tls_cert_file: Option<&String>,
+    skip_ssl_validation: bool,
+) -> Result<HttpClient, Box<dyn Error>> {
+    create_client(proxy_https, tls_cert_file, skip_ssl_validation).or_else(|e| {
+        error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no proxy and no custom certificate");
+        create_client(None, None, skip_ssl_validation)
+    })
 }
 
 /// [`create_client`] with the public roots the proxy tunnel starts from. They are the
@@ -755,5 +768,15 @@ QUI=
             .expect("direct request should succeed");
         assert_eq!(resp.status(), 200);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bad_tls_cert_file_or_proxy_falls_back() {
+        let missing = "/nonexistent/ca.pem".to_string();
+        let bad_proxy = "http://bad proxy".to_string();
+        assert!(create_client(None, Some(&missing), false).is_err());
+        assert!(create_client(Some(&bad_proxy), None, false).is_err());
+        assert!(create_client_or_fallback(None, Some(&missing), false).is_ok());
+        assert!(create_client_or_fallback(Some(&bad_proxy), Some(&missing), false).is_ok());
     }
 }

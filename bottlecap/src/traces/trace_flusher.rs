@@ -58,11 +58,17 @@ impl TraceFlusher {
         // Each URL + API key combination becomes a separate endpoint.
         let mut additional_endpoints: Vec<Endpoint> = Vec::new();
         for (endpoint_url, api_keys) in config.apm_additional_endpoints.clone() {
+            let trace_intake_url = trace_intake_url_prefixed(&endpoint_url);
+            let url = match hyper::Uri::from_str(&trace_intake_url) {
+                Ok(url) => url,
+                Err(e) => {
+                    error!("TRACES | Skipping invalid additional endpoint {endpoint_url:?}: {e}");
+                    continue;
+                }
+            };
             for api_key in api_keys {
-                let trace_intake_url = trace_intake_url_prefixed(&endpoint_url);
                 let endpoint = Endpoint {
-                    url: hyper::Uri::from_str(&trace_intake_url)
-                        .expect("can't parse additional trace intake URL, exiting"),
+                    url: url.clone(),
                     api_key: Some(api_key.clone().into()),
                     timeout_ms: config.flush_timeout * S_TO_MS,
                     test_token: None,
@@ -218,5 +224,40 @@ impl TraceFlusher {
 
         debug!("TRACES | Flushing took {} ms", start.elapsed().as_millis());
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use dogstatsd::api_key::ApiKeyFactory;
+
+    use crate::config::Config;
+    use crate::traces::http_client::create_client;
+    use crate::traces::trace_aggregator_service::AggregatorService;
+    use crate::traces::trace_flusher::TraceFlusher;
+
+    #[test]
+    fn invalid_additional_endpoint_is_skipped() {
+        let config = Arc::new(Config {
+            apm_additional_endpoints: HashMap::from([
+                ("https://bad host".to_string(), vec!["key-1".to_string()]),
+                (
+                    "https://trace.agent.datadoghq.eu".to_string(),
+                    vec!["key-2".to_string(), "key-3".to_string()],
+                ),
+            ]),
+            ..Config::default()
+        });
+        let (_, aggregator_handle) = AggregatorService::default();
+        let flusher = TraceFlusher::new(
+            aggregator_handle,
+            config,
+            Arc::new(ApiKeyFactory::new("test-api-key")),
+            create_client(None, None, false).expect("client should build"),
+        );
+        assert_eq!(flusher.additional_endpoints.len(), 2);
     }
 }

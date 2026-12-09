@@ -654,9 +654,13 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 tracer_payload.tags.extend(tags.clone());
             }
         }
+        // `get_config` already replaced an invalid `apm_dd_url`.
+        let Ok(url) = hyper::Uri::from_str(&config.apm_dd_url) else {
+            error!("TRACE_PROCESSOR | Invalid trace intake URL, dropping traces");
+            return (None, payload);
+        };
         let endpoint = Endpoint {
-            url: hyper::Uri::from_str(&config.apm_dd_url)
-                .expect("can't parse trace intake URL, exiting"),
+            url,
             // Will be set at flush time
             api_key: None,
             timeout_ms: config.flush_timeout * S_TO_MS,
@@ -1052,6 +1056,38 @@ mod tests {
             expected_tracer_payload,
             received_payload.expect("no payload received")
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_process_trace_invalid_apm_dd_url_does_not_panic() {
+        let config = Arc::new(Config {
+            apm_dd_url: "https://bad host".to_string(),
+            ..Config::default()
+        });
+        let tags_provider = create_tags_provider(config.clone());
+        let span = create_test_span(
+            11,
+            222,
+            333,
+            get_current_timestamp_nanos(),
+            true,
+            tags_provider.clone(),
+        );
+        let trace_processor = ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: default_error_sampler(),
+            error_rare_sample_tracer_drop: false,
+        };
+        let (tracer_payload, _) = trace_processor.process_traces(
+            config,
+            tags_provider,
+            tracer_header_tags::TracerHeaderTags::default(),
+            vec![vec![span]],
+            100,
+            None,
+        );
+        assert!(tracer_payload.is_none());
     }
 
     #[test]
