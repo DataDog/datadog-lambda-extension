@@ -757,6 +757,7 @@ mod tests {
             network_offset,
             cpu_offset,
             uptime_offset,
+            started_at: tokio::time::Instant::now(),
         });
 
         buffer.add_enhanced_metric_data(&request_id, enhanced_metric_data.clone());

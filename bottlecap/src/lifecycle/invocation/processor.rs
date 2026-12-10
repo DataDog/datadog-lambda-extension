@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{DateTime, Utc};
@@ -293,6 +293,7 @@ impl Processor {
                 network_offset,
                 cpu_offset,
                 uptime_offset,
+                started_at: Instant::now(),
             });
             self.context_buffer
                 .add_enhanced_metric_data(&request_id, enhanced_metric_offsets);
@@ -628,7 +629,11 @@ impl Processor {
         // In On-Demand mode, pause monitoring between invocations and emit the metrics on each invocation
         if !self.aws_config.is_managed_instance_mode() {
             self.enhanced_metrics.set_max_enhanced_metrics();
-            self.enhanced_metrics.set_usage_enhanced_metrics();
+            if self.discard_late_metric_window(request_id, metrics.duration_ms) {
+                self.enhanced_metrics.pause_usage_metrics_monitoring();
+            } else {
+                self.enhanced_metrics.set_usage_enhanced_metrics();
+            }
         }
 
         self.context_buffer
@@ -661,6 +666,35 @@ impl Processor {
 
         self.process_on_platform_runtime_done(request_id, status, tags_provider, trace_sender)
             .await;
+    }
+
+    /// When the invocation's metric window opened too late to measure the run (see
+    /// `metric_window_is_late`), discards its `/proc` snapshots so that the `/proc` enhanced
+    /// metrics are skipped, and returns true so that the caller skips the usage metrics too.
+    ///
+    /// This happens when the invocation's first event is handled after the function has finished:
+    /// a late Invoke, or a `PlatformStart` that arrives in the same telemetry batch as
+    /// `PlatformRuntimeDone`.
+    fn discard_late_metric_window(
+        &mut self,
+        request_id: &String,
+        runtime_duration_ms: f64,
+    ) -> bool {
+        let Some(context) = self.context_buffer.get_mut(request_id) else {
+            return false;
+        };
+        let Some(window) = &context.enhanced_metric_data else {
+            return false;
+        };
+        let open_for = window.started_at.elapsed();
+        if !metric_window_is_late(open_for, runtime_duration_ms) {
+            return false;
+        }
+        debug!(
+            "Invocation Processor | PlatformRuntimeDone | Skipping usage and /proc enhanced metrics for {request_id}: the metric window was open for {open_for:?}, and the run took {runtime_duration_ms} ms"
+        );
+        context.enhanced_metric_data = None;
+        true
     }
 
     async fn process_on_platform_runtime_done(
@@ -1709,6 +1743,14 @@ impl Processor {
             error!("Invocation Processor | Failed to forward durable context to logs agent: {e}");
         }
     }
+}
+
+/// Whether a metric window that was open for `open_for` when `PlatformRuntimeDone` was handled
+/// opened too late to measure a run that took `runtime_duration_ms`: it is shorter than half the
+/// run. `PlatformRuntimeDone` is handled after the run ends, so such a window opened after more
+/// than half of the run had passed.
+fn metric_window_is_late(open_for: Duration, runtime_duration_ms: f64) -> bool {
+    open_for.as_secs_f64() * 1000.0 < runtime_duration_ms / 2.0
 }
 
 /// Resolve the `exchange` (event bus) tag for `EventBridge` (`type:eventbridge`)
@@ -3927,6 +3969,98 @@ mod tests {
                 .get(&request_id.to_string())
                 .unwrap_or_else(|| panic!("no context for {request_id}"));
             assert_eq!(context.invocation_span.start, start_ns, "{request_id}");
+        }
+    }
+
+    #[test]
+    fn test_metric_window_is_late() {
+        // (how long the window was open, how long the run took in ms, whether the window is late)
+        let cases = [
+            // `PlatformStart` and `PlatformRuntimeDone` handled from the same telemetry batch
+            (Duration::from_micros(2), 15.0, true),
+            (Duration::from_millis(49), 100.0, true),
+            (Duration::from_millis(50), 100.0, false),
+            // Opened when the run started, and `PlatformRuntimeDone` handled 25 ms after it ended
+            (Duration::from_millis(125), 100.0, false),
+        ];
+        for (open_for, runtime_duration_ms, late) in cases {
+            assert_eq!(
+                metric_window_is_late(open_for, runtime_duration_ms),
+                late,
+                "{open_for:?}, {runtime_duration_ms} ms"
+            );
+        }
+    }
+
+    // In On-Demand mode, `PlatformRuntimeDone` skips the enhanced metrics measured over a metric
+    // window that opened too late; see `discard_late_metric_window`.
+    #[tokio::test]
+    async fn test_runtime_done_discards_a_late_metric_window() {
+        // (how long before `PlatformRuntimeDone` the window opened, whether its metrics are kept)
+        for (opened_before, kept) in [(Duration::ZERO, false), (Duration::from_secs(2), true)] {
+            let mut p = setup();
+            let config = Arc::clone(&p.config);
+            let tags_provider = Arc::new(provider::Provider::new(
+                Arc::clone(&config),
+                LAMBDA_RUNTIME_SLUG.to_string(),
+                &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+            ));
+            let request_id = String::from("req-A");
+            p.on_platform_start(request_id.clone(), Utc::now());
+            let window = p
+                .context_buffer
+                .get_mut(&request_id)
+                .and_then(|context| context.enhanced_metric_data.as_mut())
+                .expect("PlatformStart opened the metric window");
+            window.started_at = window
+                .started_at
+                .checked_sub(opened_before)
+                .expect("valid instant");
+            // A usage peak sampled while the window was open
+            p.enhanced_metrics
+                .enhanced_metrics_handle
+                .update_metrics(None, Some(3.0), None)
+                .expect("usage metrics service is running");
+
+            p.on_platform_runtime_done(
+                &request_id,
+                RuntimeDoneMetrics {
+                    duration_ms: 1_000.0,
+                    produced_bytes: None,
+                },
+                Status::Success,
+                None,
+                tags_provider,
+                make_trace_sender(config),
+                Utc::now().timestamp(),
+            )
+            .await;
+
+            let context = p
+                .context_buffer
+                .get(&request_id)
+                .expect("context must exist");
+            assert_eq!(
+                context.enhanced_metric_data.is_some(),
+                kept,
+                "/proc snapshots, {opened_before:?}"
+            );
+
+            // Let the task that sends the usage metrics finish
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let fd_use_sent = p
+                .enhanced_metrics
+                .aggr_handle
+                .flush()
+                .await
+                .unwrap()
+                .distributions
+                .iter()
+                .flat_map(|payload| &payload.sketches)
+                .any(|sketch| {
+                    &*sketch.metric == crate::metrics::enhanced::constants::FD_USE_METRIC
+                });
+            assert_eq!(fd_use_sent, kept, "usage metrics, {opened_before:?}");
         }
     }
 }
