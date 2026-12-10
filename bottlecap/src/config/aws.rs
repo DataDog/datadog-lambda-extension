@@ -1,6 +1,6 @@
 use std::env;
 use tokio::time::Instant;
-use tracing::error;
+use tracing::warn;
 
 use crate::tags::lambda::tags::SNAP_START_VALUE;
 
@@ -98,13 +98,13 @@ pub fn build_lambda_function_arn(account_id: &str, region: &str, function_name: 
     format!("arn:{aws_partition}:lambda:{region}:{account_id}:function:{function_name}")
 }
 
-/// Logs an error if `AWS_LAMBDA_FUNCTION_MEMORY_SIZE` is configured below 256 MB.
+/// Logs a warning if `AWS_LAMBDA_FUNCTION_MEMORY_SIZE` is configured below 256 MB.
 pub fn check_lambda_memory_size() {
     if let Ok(raw) = env::var(AWS_LAMBDA_FUNCTION_MEMORY_SIZE)
         && let Ok(memory_mb) = raw.parse::<u32>()
         && memory_mb < MIN_RECOMMENDED_MEMORY_MB
     {
-        error!(
+        warn!(
             "Configured Lambda function memory ({memory_mb} MB) is below the recommended minimum of {MIN_RECOMMENDED_MEMORY_MB} MB for the Datadog Lambda Extension, which may cause out-of-memory errors or timeouts. Increase the function's memory size to at least {MIN_RECOMMENDED_MEMORY_MB} MB."
         );
     }
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_check_lambda_memory_size_logs_error_below_256_mb() {
+    fn test_check_lambda_memory_size_logs_warning_below_256_mb() {
         for memory_mb in ["128", "255"] {
             figment::Jail::expect_with(|jail| {
                 jail.clear_env();
@@ -127,7 +127,7 @@ mod tests {
                 let output = capture_log(check_lambda_memory_size);
                 let parsed: serde_json::Value =
                     serde_json::from_str(output.trim()).expect("valid JSON log line");
-                assert_eq!(parsed["status"], "ERROR");
+                assert_eq!(parsed["status"], "WARN");
                 let message = parsed["message"].as_str().expect("string message");
                 assert!(
                     message.contains(&format!("{memory_mb} MB")),
