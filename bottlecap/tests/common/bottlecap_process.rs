@@ -85,6 +85,7 @@ impl<'api> BottlecapBuilder<'api> {
             "DD_URL",
             "DD_APM_DD_URL",
             "DD_LOGS_CONFIG_LOGS_DD_URL",
+            "DD_OTLP_CONFIG_METRICS_DD_URL",
         ] {
             self.env.insert(key.to_string(), url.to_string());
         }
@@ -290,6 +291,20 @@ impl BottlecapProcess {
 
     pub fn log_contains(&self, needle: &str) -> bool {
         self.stdout().contains(needle) || self.stderr().contains(needle)
+    }
+
+    /// Poll until the log contains `needle`, giving up after `deadline`.
+    /// Returns whether it was found. See the log-line rule in `HARNESS.md`.
+    pub async fn wait_for_log(&self, needle: &str, deadline: Instant) -> bool {
+        loop {
+            if self.log_contains(needle) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Lines of stderr that report a Rust panic. Dev builds unwind and keep
