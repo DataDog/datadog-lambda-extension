@@ -229,14 +229,14 @@ async fn assert_memory_stays_bounded(
     per_invocation: impl AsyncFn(&str, Instant),
 ) {
     // Without a memory measurement, a few invocations still check the calls and the shutdown.
-    let measured = if BottlecapProcess::can_measure_memory() {
-        MEMORY_MEASURED
+    let (warmup, measured) = if BottlecapProcess::can_measure_memory() {
+        (MEMORY_WARMUP, MEMORY_MEASURED)
     } else {
-        10
+        (0, 10)
     };
     let mut poll_by = bc.startup_deadline();
     let mut rss_baseline = None;
-    for n in 1..=MEMORY_WARMUP + measured {
+    for n in 1..=warmup + measured {
         let request_id = format!("req-{n}");
         let deadline = s
             .invoke(&request_id, INVOKE_DEADLINE, n, poll_by)
@@ -248,13 +248,13 @@ async fn assert_memory_stays_bounded(
             .await
             .unwrap();
         poll_by = deadline;
-        if n == MEMORY_WARMUP {
+        if n == warmup {
             rss_baseline = bc.rss_kb();
         }
     }
     assert!(
         s.api
-            .wait_for_next_calls(MEMORY_WARMUP + measured + 1, poll_by)
+            .wait_for_next_calls(warmup + measured + 1, poll_by)
             .await,
         "no /next after the last invocation. {}",
         bc.log_tail(40)
