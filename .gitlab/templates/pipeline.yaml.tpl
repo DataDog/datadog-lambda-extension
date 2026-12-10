@@ -21,7 +21,7 @@ variables:
   CI_DOCKER_TARGET_VERSION: latest
 
 .dd-pkg-publish:
-  image: registry.ddbuild.io/agent-delivery/dd-pkg:v0.9.3
+  image: registry.ddbuild.io/agent-delivery/dd-pkg:v159349830-5b76aaad@sha256:8dbe9f8d9f386651bd6d29d0a0c56026ccdefccc42194109e711ae68d3ab00b5
   tags: ["arch:arm64"]
   variables:
     IMG_SIGNING: "false"
@@ -61,11 +61,10 @@ cargo clippy:
     - apt-get update && apt-get install -y --fix-missing --no-install-recommends golang-go
     - cd bottlecap
     # We need to do these separately because the fips feature is incompatible with the default feature.
-    - cargo clippy --workspace --features default
-    - cargo clippy --workspace --no-default-features --features fips
-    # The test-mode feature gates the bottlecap-test-mode binary via
-    # required-features, so no other job compiles it.
-    - cargo clippy --workspace --features default,test-mode
+    - cargo clippy --workspace --all-targets --features default
+    - cargo clippy --workspace --all-targets --no-default-features --features fips
+    # Also lint the feature-gated test-mode and mock-intake binaries.
+    - cargo clippy --workspace --all-targets --features default,test-mode,mock-intake
 
 {{ range $flavor := (ds "flavors").flavors }}
 
@@ -96,6 +95,82 @@ bottlecap ({{ $flavor.name }}):
     FILE_SUFFIX: {{ $flavor.suffix }}
   script:
     - .gitlab/scripts/compile_bottlecap.sh
+
+{{ if index $flavor "keep_symbols" }}
+# Per-commit release binaries for analysis. Runs on main and tags (manual elsewhere),
+# never blocks the pipeline. Bundles the shipped stripped binary from
+# `bottlecap ({{ $flavor.name }})` with a second compile that keeps the symbol table,
+# under one artifact named after the commit, kept for 90 days. The shipped layer does not change.
+#   latest main: $CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/main/raw/.binaries/bottlecap-{{ $flavor.suffix }}-unstripped?job=bottlecap+symbols+({{ $flavor.name }})
+bottlecap symbols ({{ $flavor.name }}):
+  stage: compile
+  image: registry.ddbuild.io/images/docker:27.3.1@sha256:966b6cd18c53e3730e7aaea2c0ca6b6b9877dcff11d9446f25ee5bc2293585d0
+  tags: ["arch:{{ $flavor.arch }}"]
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      allow_failure: true
+    - if: '$CI_COMMIT_TAG'
+      allow_failure: true
+    - when: manual
+      allow_failure: true
+  needs:
+    - bottlecap ({{ $flavor.name }})
+  timeout: 20m
+  retry:
+    max: 2
+    when:
+      - stuck_or_timeout_failure
+      # GitLab gives a job that exceeds `timeout` this reason, not the one above.
+      - job_execution_timeout
+      - runner_system_failure
+  artifacts:
+    name: bottlecap-{{ $flavor.suffix }}-${CI_COMMIT_SHORT_SHA}
+    expire_in: 90 days
+    paths:
+      - .binaries/bottlecap-{{ $flavor.suffix }}
+      - .binaries/bottlecap-{{ $flavor.suffix }}-unstripped
+      - .binaries/bottlecap-{{ $flavor.suffix }}.build-info
+  variables:
+    ARCHITECTURE: {{ $flavor.arch }}
+    ALPINE: {{ $flavor.alpine }}
+    FIPS: {{ $flavor.fips }}
+    FILE_SUFFIX: {{ $flavor.suffix }}
+    KEEP_SYMBOLS: "1"
+  script:
+    - .gitlab/scripts/compile_bottlecap.sh
+    - printf 'commit=%s\nref=%s\npipeline=%s\njob=%s\n' "$CI_COMMIT_SHA" "$CI_COMMIT_REF_NAME" "$CI_PIPELINE_URL" "$CI_JOB_URL" > .binaries/bottlecap-{{ $flavor.suffix }}.build-info
+    - ls -la .binaries/
+    - echo "unstripped binary for ${CI_COMMIT_SHA}:" "${CI_JOB_URL}/artifacts/raw/.binaries/bottlecap-{{ $flavor.suffix }}-unstripped"
+
+# Size and ELF report of the compiled binary against the latest main build
+# (the `bottlecap symbols ({{ $flavor.name }})` artifact). Informational: it
+# never fails on a number; a growth over BINARY_SIZE_WARN_KIB prints a WARNING
+# line. Table in the job log and in .binary-report/report.md.
+binary report ({{ $flavor.name }}):
+  stage: build
+  # The CI image the cargo jobs use (Debian based: bash present, apt works).
+  image: ${CI_DOCKER_TARGET_IMAGE}:${CI_DOCKER_TARGET_VERSION}
+  tags: ["arch:amd64"]
+  needs:
+    - bottlecap ({{ $flavor.name }})
+  dependencies:
+    - bottlecap ({{ $flavor.name }})
+  allow_failure: true
+  timeout: 10m
+  variables:
+    FILE_SUFFIX: {{ $flavor.suffix }}
+    BINARY_SIZE_WARN_KIB: "256"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .binary-report/
+    reports:
+      metrics: .binary-report/metrics.txt
+  script:
+    - command -v python3 >/dev/null || (apt-get update && apt-get install -y --no-install-recommends python3)
+    - python3 -I .gitlab/scripts/binary_report.py --suffix "$FILE_SUFFIX"
+{{ end }}{{/* end keep_symbols */}}
 
 layer ({{ $flavor.name }}):
   stage: build
