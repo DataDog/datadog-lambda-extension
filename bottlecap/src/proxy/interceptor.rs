@@ -54,7 +54,9 @@ pub async fn start(
 ) -> Result<CancellationToken, Box<dyn std::error::Error>> {
     let socket = get_proxy_socket_address(aws_config.aws_lwa_proxy_lambda_runtime_api.as_ref());
     // Bind here, so a taken port is a returned error, not a panic in the server task.
-    let server = TcpListener::bind(&socket).await?;
+    let server = TcpListener::bind(&socket)
+        .await
+        .map_err(|e| format!("can't bind {socket}: {e}"))?;
     let shutdown_token = CancellationToken::new();
 
     let mut connector = HttpConnector::new();
@@ -610,12 +612,13 @@ mod tests {
         let addr = held.local_addr().expect("local_addr").to_string();
 
         let config = Arc::new(Config::default());
-        let aws_config = Arc::new(test_aws_config(Some(addr)));
+        let aws_config = Arc::new(test_aws_config(Some(addr.clone())));
         let propagator = Arc::new(DatadogCompositePropagator::new(Arc::clone(&config)));
         let handle = spawn_invocation_processor(&config, &aws_config, &propagator);
 
         let result = start(aws_config, handle, None, propagator, false).await;
-        assert!(result.is_err());
+        let error = result.expect_err("the port is taken").to_string();
+        assert!(error.contains(&addr), "{error}");
     }
 
     #[tokio::test]

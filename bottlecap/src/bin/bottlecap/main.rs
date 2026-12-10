@@ -1442,8 +1442,8 @@ async fn start_api_runtime_proxy(
     .inspect_err(|e| {
         error!(
             "PROXY | Failed to start the API runtime proxy, running without it: {e}. \
-            The runtime still targets 127.0.0.1:9000 (AWS_LAMBDA_RUNTIME_API set by \
-            /opt/datadog_wrapper), so its Runtime API calls can fail"
+            The runtime may still send its Runtime API calls to that address (set by \
+            /opt/datadog_wrapper or AWS_LWA_LAMBDA_RUNTIME_API_PROXY), so they can fail"
         );
     })
     .ok()
