@@ -58,7 +58,7 @@ impl Provider {
     }
 
     #[must_use]
-    pub fn get_function_tags_map(&self) -> hash_map::HashMap<String, String> {
+    pub fn get_function_tags_map(&self) -> &hash_map::HashMap<String, String> {
         self.tag_provider.get_function_tags_map()
     }
 }
@@ -68,7 +68,7 @@ trait GetTags {
     fn get_canonical_id(&self) -> Option<String>;
     fn get_canonical_resource_name(&self) -> Option<String>;
     fn get_tags_map(&self) -> &hash_map::HashMap<String, String>;
-    fn get_function_tags_map(&self) -> hash_map::HashMap<String, String>;
+    fn get_function_tags_map(&self) -> &hash_map::HashMap<String, String>;
 }
 
 impl GetTags for TagProvider {
@@ -96,7 +96,7 @@ impl GetTags for TagProvider {
         }
     }
 
-    fn get_function_tags_map(&self) -> hash_map::HashMap<String, String> {
+    fn get_function_tags_map(&self) -> &hash_map::HashMap<String, String> {
         match self {
             TagProvider::Lambda(lambda_tags) => lambda_tags.get_function_tags_map(),
         }
