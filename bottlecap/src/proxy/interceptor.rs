@@ -646,10 +646,9 @@ mod tests {
             let response = router.clone().oneshot(next).await.expect("next failed");
             assert_eq!(response.status(), StatusCode::OK);
             // The task for the event runs once the proxy has forwarded the whole body.
-            response
-                .into_body()
-                .collect()
+            tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
                 .await
+                .expect("event body did not finish")
                 .expect("failed to read event");
 
             let result = Request::builder()
