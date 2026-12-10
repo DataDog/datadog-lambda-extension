@@ -3746,10 +3746,7 @@ mod tests {
     /// Without `tracer_sends_request_id`, the tracer's calls are paired by order, as for older
     /// tracers.
     async fn replay(events: &[Event], tracer_sends_request_id: bool) -> Vec<String> {
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
 
         let config = Arc::new(config::Config {
             apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
