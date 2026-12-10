@@ -132,6 +132,17 @@ fn reap_finished(join_set: &mut JoinSet<()>) {
     }
 }
 
+/// Reaps finished tasks and spawns `task`, releasing the lock before returning so callers
+/// don't hold it across the upstream forward.
+async fn spawn_tracked<F>(tasks: &Mutex<JoinSet<()>>, task: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut join_set = tasks.lock().await;
+    reap_finished(&mut join_set);
+    join_set.spawn(task);
+}
+
 async fn record_dsm_consume_from_invocation_next(
     invocation_processor: &InvocationProcessorHandle,
     parts: &http::response::Parts,
@@ -237,11 +248,9 @@ async fn invocation_next_proxy(
     let (intercepted_tee_body, intercepted_completion_receiver) =
         TeeBodyWithCompletion::new(intercepted_body);
 
-    let mut join_set = tasks.lock().await;
-    reap_finished(&mut join_set);
     let intercepted_parts_clone = intercepted_parts.clone();
     let propagator = Arc::clone(&propagator);
-    join_set.spawn(async move {
+    spawn_tracked(&tasks, async move {
         if let Ok(body) = intercepted_completion_receiver.await {
             debug!("PROXY | invocation_next_proxy | intercepted body completed");
 
@@ -301,7 +310,8 @@ async fn invocation_next_proxy(
                 InvocationNextProcessingMode::None => {}
             }
         }
-    });
+    })
+    .await;
 
     match build_forward_response(intercepted_parts, Body::new(intercepted_tee_body)) {
         Ok(r) => r,
@@ -331,10 +341,8 @@ async fn invocation_response_proxy(
 
     // The outgoing body is what the final user will see.
     // Which is what AWS Lambda returns, in turn what we want to process.
-    let mut join_set = tasks.lock().await;
-    reap_finished(&mut join_set);
     let aws_config_clone = aws_config.clone();
-    join_set.spawn(async move {
+    spawn_tracked(&tasks, async move {
         if let Ok(body) = outgoing_completion_receiver.await {
             debug!("PROXY | invocation_response_proxy | intercepted outgoing body completed");
             if let Some(appsec_processor) = appsec_processor {
@@ -349,7 +357,8 @@ async fn invocation_response_proxy(
                 lwa::process_invocation_response(&invocation_processor, &body).await;
             }
         }
-    });
+    })
+    .await;
 
     let request = match build_proxy_request(&aws_config, parts, outgoing_tee_body) {
         Ok(r) => r,
