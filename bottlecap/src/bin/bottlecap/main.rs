@@ -135,13 +135,6 @@ async fn main() -> anyhow::Result<()> {
     let step_start_time = Instant::now();
     prepare_client_provider()?;
     cold_start_durations.prepare_client_provider_ms = elapsed_ms(step_start_time);
-    let step_start_time = Instant::now();
-    let client = create_reqwest_client_builder()
-        .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e:?}"))?
-        .no_proxy()
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to create client: {e:?}"))?;
-    cold_start_durations.create_extensions_api_client_ms = elapsed_ms(step_start_time);
 
     // Lambda starts the runtime once every extension has registered, and
     // tracers probe `/info` early in their init. Bind the trace agent's port
@@ -150,20 +143,46 @@ async fn main() -> anyhow::Result<()> {
         .inspect_err(|e| error!("Error starting trace agent: {e:?}"))
         .ok();
 
-    let cloned_client = client.clone();
+    // Build the register/`/next` reqwest client and register the extension on a
+    // background task. Both the TLS client build (which loads native root certs)
+    // and the register network round-trip then overlap with config parsing and
+    // the shared client build on the main task below, instead of running
+    // serially. The task hands back the client because the `/next` long-poll
+    // reuses it for the lifetime of the extension.
+    //
+    // This client is kept separate from the shared flushing client on purpose:
+    // the Extension API register + `/next` long-poll must NOT route through
+    // `DD_PROXY_HTTPS` (hence `.no_proxy()`) and must NOT carry the shared
+    // client's `flush_timeout` (which would abort the long-poll that blocks
+    // until the next invocation). Those needs conflict, so the two clients
+    // cannot be collapsed into one — we overlap their construction instead.
+    let step_start_time = Instant::now();
     let runtime_api = aws_config.runtime_api.clone();
     let managed_instance_mode = aws_config.is_managed_instance_mode();
-    let response = tokio::task::spawn(async move {
-        let step_start_time = Instant::now();
+    let register_handle = tokio::task::spawn(async move {
+        let client = tokio::task::spawn_blocking(|| {
+            create_reqwest_client_builder()
+                .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e:?}"))?
+                .no_proxy()
+                .build()
+                .map_err(|e| anyhow::anyhow!("Failed to create client: {e:?}"))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to join client build task: {e:?}"))??;
+        let create_client_ms = elapsed_ms(step_start_time);
+        let register_start_time = Instant::now();
         let response = extension::register(
-            &cloned_client,
+            &client,
             &runtime_api,
             extension::EXTENSION_NAME,
             managed_instance_mode,
         )
-        .await;
-        (response, elapsed_ms(step_start_time))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to register extension: {e:?}"))?;
+        let register_ms = elapsed_ms(register_start_time);
+        Ok::<_, anyhow::Error>((client, response, create_client_ms, register_ms))
     });
+
     // First load the AWS configuration
     let lambda_directory: String =
         env::var("LAMBDA_TASK_ROOT").unwrap_or_else(|_| "/var/task".to_string());
@@ -182,18 +201,19 @@ async fn main() -> anyhow::Result<()> {
 
     // Build one shared reqwest::Client for metrics, logs, trace proxy flushing, and calls to
     // Datadog APIs (e.g. delegated auth). reqwest::Client is Arc-based internally, so cloning
-    // just increments a refcount and shares the connection pool.
+    // just increments a refcount and shares the connection pool. Its TLS build overlaps with
+    // the register client build kicked off above.
     let step_start_time = Instant::now();
     let shared_client = bottlecap::http::get_client(&config);
     let api_key_factory = create_api_key_factory(&config, &aws_config, &shared_client);
     cold_start_durations.create_shared_client_ms = elapsed_ms(step_start_time);
 
     let step_start_time = Instant::now();
-    let (response, register_extension_ms) = response
+    let (client, r, create_client_ms, register_ms) = register_handle
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to join task: {e:?}"))?;
-    let r = response.map_err(|e| anyhow::anyhow!("Failed to register extension: {e:?}"))?;
-    cold_start_durations.register_extension_ms = register_extension_ms;
+        .map_err(|e| anyhow::anyhow!("Failed to join task: {e:?}"))??;
+    cold_start_durations.create_extensions_api_client_ms = create_client_ms;
+    cold_start_durations.register_extension_ms = register_ms;
     cold_start_durations.wait_for_register_ms = elapsed_ms(step_start_time);
 
     match extension_loop_active(
