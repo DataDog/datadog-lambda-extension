@@ -57,10 +57,14 @@ export DD_TRACE_STATS_COMPUTATION_ENABLED="${DD_TRACE_STATS_COMPUTATION_ENABLED:
 debug_log "DD_TRACE_STATS_COMPUTATION_ENABLED: $DD_TRACE_STATS_COMPUTATION_ENABLED"
 
 # When the tracer has no API key, load feature flag config through the
-# extension, which adds the key it resolved (e.g. from DD_API_KEY_SECRET_ARN).
-# The variables are every API key setting dd-trace-java reads, plus
+# extension, which adds the key it resolved from a secret, KMS or SSM. The
+# first list is every API key setting dd-trace-java reads, plus
 # DATADOG_API_KEY, which dd-trace-js reads (Node uses this wrapper for AppSec).
-if [[ "$DD_API_KEY$DATADOG_API_KEY$DD_API_KEY_FILE$DD_PROFILING_API_KEY$DD_PROFILING_API_KEY_FILE$DD_PROFILING_APIKEY$DD_PROFILING_APIKEY_FILE" =~ ^[[:space:]]*$ ]]
+# The second check skips customers whose only key is one the wrapper can't
+# see (a Java system property or a config file): without a key of its own,
+# the extension would reply 403.
+if [[ "$DD_API_KEY$DATADOG_API_KEY$DD_API_KEY_FILE$DD_PROFILING_API_KEY$DD_PROFILING_API_KEY_FILE$DD_PROFILING_APIKEY$DD_PROFILING_APIKEY_FILE" =~ ^[[:space:]]*$ ]] &&
+  [[ "$DD_API_KEY_SECRET_ARN$DD_KMS_API_KEY$DD_API_KEY_SSM_ARN" =~ [^[:space:]] ]]
 then
   export DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL="${DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL:-http://127.0.0.1:8126}"
 fi
