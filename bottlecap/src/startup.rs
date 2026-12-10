@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc::Sender};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
-use crate::appsec::processor::Processor as AppSecProcessor;
+use crate::appsec::DeferredProcessor as AppSecProcessor;
 use crate::config::Config;
 use crate::lifecycle::invocation::processor_service::InvocationProcessorHandle;
 use crate::tags::provider::Provider as TagProvider;
@@ -106,7 +106,7 @@ pub fn build_trace_agent(
     api_key_factory: &Arc<ApiKeyFactory>,
     tags_provider: &Arc<TagProvider>,
     invocation_processor_handle: InvocationProcessorHandle,
-    appsec_processor: Option<Arc<TokioMutex<AppSecProcessor>>>,
+    appsec_processor: Option<AppSecProcessor>,
     client: &reqwest::Client,
     proxy_aggregator: Arc<TokioMutex<proxy_aggregator::Aggregator>>,
     stats_url_override: Option<String>,
@@ -244,7 +244,7 @@ pub fn start_trace_agent(
     api_key_factory: &Arc<ApiKeyFactory>,
     tags_provider: &Arc<TagProvider>,
     invocation_processor_handle: InvocationProcessorHandle,
-    appsec_processor: Option<Arc<TokioMutex<AppSecProcessor>>>,
+    appsec_processor: Option<AppSecProcessor>,
     client: &reqwest::Client,
     proxy_aggregator: Arc<TokioMutex<proxy_aggregator::Aggregator>>,
     listener: Option<tokio::net::TcpListener>,

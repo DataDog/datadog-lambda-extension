@@ -2,7 +2,7 @@ use crate::lifecycle::invocation::processor_service::InvocationProcessorHandle;
 use crate::lifecycle::invocation::triggers::IdentifiedTrigger;
 use crate::traces::propagation::DatadogCompositePropagator;
 use crate::{
-    appsec::processor::Processor as AppSecProcessor, config::aws::AwsConfig,
+    appsec::DeferredProcessor as AppSecProcessor, config::aws::AwsConfig,
     extension::EXTENSION_HOST, lwa, proxy::tee_body::TeeBodyWithCompletion,
 };
 use axum::{
@@ -32,7 +32,7 @@ type InterceptorState = (
     Arc<AwsConfig>,
     Arc<Client<HttpConnector, Body>>,
     InvocationProcessorHandle,
-    Option<Arc<Mutex<AppSecProcessor>>>,
+    Option<AppSecProcessor>,
     Arc<DatadogCompositePropagator>,
     bool,
     Arc<Mutex<JoinSet<()>>>,
@@ -48,7 +48,7 @@ enum InvocationNextProcessingMode {
 pub fn start(
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: InvocationProcessorHandle,
-    appsec_processor: Option<Arc<Mutex<AppSecProcessor>>>,
+    appsec_processor: Option<AppSecProcessor>,
     propagator: Arc<DatadogCompositePropagator>,
     dsm_consume_enabled: bool,
 ) -> Result<CancellationToken, Box<dyn std::error::Error>> {
@@ -239,16 +239,12 @@ async fn invocation_next_proxy(
                     .headers
                     .get("Lambda-Runtime-Aws-Request-Id")
                     .and_then(|v| v.to_str().ok())
+                && let Ok(trigger) = IdentifiedTrigger::from_slice(&body)
+                && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
             {
-                {
-                    if let Ok(trigger) = IdentifiedTrigger::from_slice(&body) {
-                        appsec_processor
-                            .lock()
-                            .await
-                            .process_invocation_next(request_id, &trigger)
-                            .await;
-                    }
-                }
+                appsec_processor
+                    .process_invocation_next(request_id, &trigger)
+                    .await;
             }
 
             // Drive full LWA universal instrumentation only for LWA and the
@@ -325,10 +321,10 @@ async fn invocation_response_proxy(
     join_set.spawn(async move {
         if let Ok(body) = outgoing_completion_receiver.await {
             debug!("PROXY | invocation_response_proxy | intercepted outgoing body completed");
-            if let Some(appsec_processor) = appsec_processor {
+            if let Some(appsec_processor) = appsec_processor
+                && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
+            {
                 appsec_processor
-                    .lock()
-                    .await
                     .process_invocation_result(&request_id, &body)
                     .await;
             }
@@ -389,11 +385,11 @@ async fn invocation_error_proxy(
 ) -> Response {
     debug!("PROXY | invocation_error_proxy | api_version: {api_version}, request_id: {request_id}");
     let State((_, _, _, appsec_processor, _, _, _)) = &state;
-    if let Some(appsec_processor) = appsec_processor {
+    if let Some(appsec_processor) = appsec_processor
+        && let Some(appsec_processor) = appsec_processor.lock().await.as_mut()
+    {
         // Marking any outstanding security context as finalized by sending a blank response.
         appsec_processor
-            .lock()
-            .await
             .process_invocation_result(&request_id, &Bytes::from("{}"))
             .await;
     }
@@ -518,7 +514,7 @@ where
 mod tests {
     use http_body_util::BodyExt;
     use std::{collections::HashMap, time::Duration};
-    use tokio::{sync::Mutex as TokioMutex, time::Instant};
+    use tokio::time::Instant;
 
     use dogstatsd::{aggregator::AggregatorService, metric::EMPTY_TAGS};
     use http_body_util::Full;
@@ -528,8 +524,8 @@ mod tests {
     use super::*;
     use crate::lifecycle::invocation::processor_service::InvocationProcessorService;
     use crate::{
-        LAMBDA_RUNTIME_SLUG, appsec::processor::Error::FeatureDisabled as AppSecFeatureDisabled,
-        config::Config, tags::provider::Provider, traces::propagation::DatadogCompositePropagator,
+        LAMBDA_RUNTIME_SLUG, appsec, config::Config, tags::provider::Provider,
+        traces::propagation::DatadogCompositePropagator,
     };
 
     fn test_aws_config(aws_lwa_proxy_lambda_runtime_api: Option<String>) -> AwsConfig {
@@ -633,16 +629,7 @@ mod tests {
             invocation_processor_service.run().await;
         });
 
-        let appsec_processor = match AppSecProcessor::new(&config) {
-            Ok(p) => Some(Arc::new(TokioMutex::new(p))),
-            Err(AppSecFeatureDisabled) => None,
-            Err(e) => {
-                error!(
-                    "PROXY | aap | error creating App & API Protection processor, the feature will be disabled: {e}"
-                );
-                None
-            }
-        };
+        let appsec_processor = appsec::defer_processor(&config);
 
         let proxy_handle = start(
             aws_config,
