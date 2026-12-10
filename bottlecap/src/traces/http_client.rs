@@ -310,29 +310,42 @@ pub fn create_client(
     )
 }
 
-/// [`create_client`], but a bad certificate falls back to a client without it, and a bad
-/// proxy to a client without the proxy, so a config error costs an error log instead of the
-/// trace pipeline. A valid proxy is kept when only the certificate is bad.
+/// [`create_client`], but a bad proxy or certificate costs an error log instead of the trace
+/// pipeline. It tries the full config, then the proxy without the certificate, then the
+/// certificate without the proxy, then neither, so a valid setting is kept.
 pub fn create_client_or_fallback(
     proxy_https: Option<&String>,
     tls_cert_file: Option<&String>,
     skip_ssl_validation: bool,
 ) -> Result<HttpClient, Box<dyn Error>> {
-    create_client(proxy_https, tls_cert_file, skip_ssl_validation)
-        .or_else(|e| {
-            if tls_cert_file.is_none() {
-                return Err(e);
+    let attempts = [
+        (proxy_https, tls_cert_file),
+        (proxy_https, None),
+        (None, tls_cert_file),
+        (None, None),
+    ];
+    let mut first_error: Option<Box<dyn Error>> = None;
+    for (i, (proxy, cert)) in attempts.iter().enumerate() {
+        if attempts[..i].contains(&(*proxy, *cert)) {
+            continue;
+        }
+        match create_client(*proxy, *cert, skip_ssl_validation) {
+            Ok(client) => {
+                if let Some(e) = first_error {
+                    error!(
+                        "HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using proxy: {}, custom certificate: {}",
+                        proxy.is_some(),
+                        cert.is_some()
+                    );
+                }
+                return Ok(client);
             }
-            error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no custom certificate");
-            create_client(proxy_https, None, skip_ssl_validation)
-        })
-        .or_else(|e| {
-            if proxy_https.is_none() {
-                return Err(e);
+            Err(e) => {
+                first_error.get_or_insert(e);
             }
-            error!("HTTP_CLIENT | Failed to create the trace HTTP client: {e}, using no proxy");
-            create_client(None, None, skip_ssl_validation)
-        })
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "no HTTP client attempt".into()))
 }
 
 /// [`create_client`] with the public roots the proxy tunnel starts from. They are the
@@ -796,6 +809,23 @@ QUI=
         // but only after a CONNECT through the proxy.
         assert!(get(&client, server).await.is_err());
         assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    /// A bad proxy must not drop a valid certificate: the private-CA server is still trusted.
+    #[tokio::test]
+    async fn bad_proxy_keeps_valid_tls_cert_file() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server = spawn_tls_server(hits.clone()).await;
+        let ca = pem_file(TEST_CA_CERT_PEM);
+        let bad_proxy = "http://bad proxy".to_string();
+
+        let client = create_client_or_fallback(Some(&bad_proxy), Some(&path_string(&ca)), false)
+            .expect("client");
+        let resp = get(&client, server)
+            .await
+            .expect("the custom CA must still be trusted");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
