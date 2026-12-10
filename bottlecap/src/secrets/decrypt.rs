@@ -6,9 +6,10 @@ use crate::fips::compute_aws_api_host;
 use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
+use dogstatsd::api_key::ApiKeyResolveError;
 use hmac::{Hmac, Mac};
-use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Error;
@@ -23,7 +24,7 @@ pub async fn resolve_secrets(
     config: Arc<Config>,
     aws_config: Arc<AwsConfig>,
     shared_client: Client,
-) -> Option<String> {
+) -> Result<String, ApiKeyResolveError> {
     let api_key_candidate = if !config.ext.api_key_secret_arn.is_empty()
         || !config.ext.kms_api_key.is_empty()
         || !config.ext.api_key_ssm_arn.is_empty()
@@ -33,9 +34,13 @@ pub async fn resolve_secrets(
 
         // The delegated-auth path (dd_org_uuid) talks to a Datadog endpoint and so uses
         // `shared_client` below, which does honor the proxy and tls_cert_file settings.
-        let client = build_direct_aws_client()?;
+        let client = build_direct_aws_client().ok_or_else(|| {
+            ApiKeyResolveError::Transient("could not build the AWS client".to_string())
+        })?;
 
-        let aws_credentials = get_aws_credentials(&client).await?;
+        let aws_credentials = get_aws_credentials(&client).await.ok_or_else(|| {
+            ApiKeyResolveError::Transient("could not get AWS credentials".to_string())
+        })?;
 
         let decrypted_key = if !config.dd_org_uuid.is_empty() {
             delegated_auth::get_delegated_api_key(
@@ -77,7 +82,7 @@ pub async fn resolve_secrets(
             Ok(key) => Some(key),
             Err(err) => {
                 error!("Error decrypting key: {}", err);
-                None
+                return Err(classify_decrypt_error(err.as_ref()));
             }
         }
     } else {
@@ -85,6 +90,77 @@ pub async fn resolve_secrets(
     };
 
     clean_api_key(api_key_candidate)
+        .ok_or_else(|| ApiKeyResolveError::Permanent("the API key is empty".to_string()))
+}
+
+/// AWS error types that will not go away until someone changes the secret, the KMS key or the
+/// function's permissions. Every other failure, including throttling, 5xx and network errors, is
+/// treated as transient.
+const PERMANENT_AWS_ERROR_TYPES: &[&str] = &[
+    // Any service: the function's role is not allowed to read the secret or use the key.
+    "AccessDeniedException",
+    // Secrets Manager: the secret does not exist, is scheduled for deletion, or cannot be
+    // decrypted with its KMS key.
+    "ResourceNotFoundException",
+    "InvalidRequestException",
+    "DecryptionFailure",
+    // KMS: the key does not exist, is disabled or pending deletion, or does not match the
+    // ciphertext.
+    "NotFoundException",
+    "DisabledException",
+    "KMSInvalidStateException",
+    "InvalidCiphertextException",
+    "IncorrectKeyException",
+    // SSM: the parameter does not exist.
+    "ParameterNotFound",
+];
+
+fn classify_decrypt_error(
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+) -> ApiKeyResolveError {
+    match err.downcast_ref::<AwsApiError>() {
+        Some(aws_err) if PERMANENT_AWS_ERROR_TYPES.contains(&aws_err.error_type.as_str()) => {
+            ApiKeyResolveError::Permanent(aws_err.to_string())
+        }
+        Some(aws_err) => ApiKeyResolveError::Transient(aws_err.to_string()),
+        // Only AWS error responses are known to hold nothing secret, so other errors get a fixed
+        // message.
+        None => ApiKeyResolveError::Transient(
+            "the request to AWS failed or its response could not be read".to_string(),
+        ),
+    }
+}
+
+/// A non-2xx response from an AWS API. Holds only the status and AWS's error type, never the
+/// response body, so it is safe to log.
+#[derive(Debug)]
+struct AwsApiError {
+    status: StatusCode,
+    error_type: String,
+}
+
+impl std::fmt::Display for AwsApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AWS returned {} ({})", self.error_type, self.status)
+    }
+}
+
+impl std::error::Error for AwsApiError {}
+
+/// Reads the AWS error type from a JSON error body. AWS sends either `ResourceNotFoundException`
+/// or a namespaced form such as `com.amazonaws.kms#NotFoundException`, optionally followed by a
+/// `:` and a URL.
+fn aws_error_type(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["__type"].as_str().map(str::to_string))
+        .map_or_else(
+            || "an unknown error".to_string(),
+            |t| {
+                let t = t.split(':').next().unwrap_or_default();
+                t.rsplit('#').next().unwrap_or_default().to_string()
+            },
+        )
 }
 
 /// Dedicated client for *direct* AWS control-plane calls (KMS / Secrets Manager / SSM / STS, and
@@ -227,8 +303,8 @@ async fn fetch_additional_endpoints<T: serde::de::DeserializeOwned>(
         return None;
     };
 
-    // Any error is dropped rather than logged, as it carries the Secrets Manager response body,
-    // which can hold secrets.
+    // Any error is dropped rather than logged, to keep anything from the Secrets Manager response
+    // out of the logs.
     let Ok(blob) = result else {
         error!("Failed to fetch secret from {env_var}");
         return None;
@@ -286,15 +362,22 @@ async fn decrypt_aws_kms(
         },
     );
 
-    let v = request(json_body, headers?, client).await?;
+    // `InvalidCiphertextException` means the key may have been encrypted with the function name
+    // as context, and `AccessDeniedException` that the key policy may require that context, so
+    // the second attempt adds it. Any other error is returned as is.
+    let first_attempt = match request(json_body, headers?, client).await {
+        Ok(v) => Some(v),
+        Err(err) if should_retry_with_context(err.as_ref()) => None,
+        Err(err) => return Err(err),
+    };
 
-    if let Some(secret_string_b64) = v["Plaintext"].as_str() {
+    if let Some(secret_string_b64) = first_attempt.as_ref().and_then(|v| v["Plaintext"].as_str()) {
         let secret_string = String::from_utf8(BASE64_STANDARD.decode(secret_string_b64)?)?;
         Ok(secret_string)
     } else {
         let json_body = &serde_json::json!({
             "CiphertextBlob": kms_key,
-            "encryptionContext": { "LambdaFunctionName": aws_config.function_name }
+            "EncryptionContext": { "LambdaFunctionName": aws_config.function_name }
         });
 
         let headers = build_get_secret_signed_headers(
@@ -315,9 +398,19 @@ async fn decrypt_aws_kms(
             let secret_string = String::from_utf8(BASE64_STANDARD.decode(secret_string_b64)?)?;
             Ok(secret_string)
         } else {
-            Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+            Err(Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the KMS response had no Plaintext",
+            )
+            .into())
         }
     }
+}
+
+fn should_retry_with_context(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.downcast_ref::<AwsApiError>().is_some_and(|e| {
+        e.error_type == "InvalidCiphertextException" || e.error_type == "AccessDeniedException"
+    })
 }
 
 async fn decrypt_aws_sm(
@@ -368,7 +461,11 @@ fn extract_secret_string(v: &Value) -> Result<String, Box<dyn std::error::Error 
         }
         Ok(secret_string.to_string())
     } else {
-        Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+        Err(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the Secrets Manager response had no SecretString",
+        )
+        .into())
     }
 }
 
@@ -402,7 +499,11 @@ async fn decrypt_aws_ssm(
     {
         return Ok(value.to_string());
     }
-    Err(Error::new(std::io::ErrorKind::InvalidData, v.to_string()).into())
+    Err(Error::new(
+        std::io::ErrorKind::InvalidData,
+        "the SSM response had no Parameter.Value",
+    )
+    .into())
 }
 
 async fn get_aws_credentials(client: &Client) -> Option<AwsCredentials> {
@@ -469,7 +570,16 @@ async fn request(
         .json(json_body)
         .headers(headers);
 
-    let body = req.send().await?.text().await?;
+    let resp = req.send().await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(AwsApiError {
+            status,
+            error_type: aws_error_type(&body),
+        }
+        .into());
+    }
     let v: Value = serde_json::from_str(&body)?;
     Ok(v)
 }
@@ -627,6 +737,101 @@ mod tests {
         let v = make_sm_response(raw);
         let result = extract_secret_string(&v).expect("should fall back to raw string");
         assert_eq!(result, raw);
+    }
+
+    #[test]
+    fn test_aws_error_type() {
+        assert_eq!(
+            aws_error_type(r#"{"__type":"ResourceNotFoundException","Message":"not found"}"#),
+            "ResourceNotFoundException"
+        );
+        assert_eq!(
+            aws_error_type(r#"{"__type":"com.amazonaws.kms#NotFoundException"}"#),
+            "NotFoundException"
+        );
+        assert_eq!(
+            aws_error_type(
+                r#"{"__type":"AccessDeniedException:http://internal.amazon.com/coral/com.amazon.coral.service/"}"#
+            ),
+            "AccessDeniedException"
+        );
+        assert_eq!(
+            aws_error_type("<html>bad gateway</html>"),
+            "an unknown error"
+        );
+    }
+
+    #[test]
+    fn test_classify_decrypt_error() {
+        let classify = |error_type: &str, status: StatusCode| {
+            let err: Box<dyn std::error::Error + Send + Sync> = Box::new(AwsApiError {
+                status,
+                error_type: error_type.to_string(),
+            });
+            classify_decrypt_error(err.as_ref())
+        };
+        let is_permanent = |e: ApiKeyResolveError| matches!(e, ApiKeyResolveError::Permanent(_));
+
+        assert!(is_permanent(classify(
+            "ResourceNotFoundException",
+            StatusCode::BAD_REQUEST
+        )));
+        assert!(is_permanent(classify(
+            "AccessDeniedException",
+            StatusCode::BAD_REQUEST
+        )));
+        assert!(is_permanent(classify(
+            "DisabledException",
+            StatusCode::BAD_REQUEST
+        )));
+        assert!(!is_permanent(classify(
+            "ThrottlingException",
+            StatusCode::BAD_REQUEST
+        )));
+        assert!(!is_permanent(classify(
+            "InternalServiceError",
+            StatusCode::INTERNAL_SERVER_ERROR
+        )));
+
+        let other: Box<dyn std::error::Error + Send + Sync> = Box::new(Error::new(
+            std::io::ErrorKind::InvalidData,
+            "SECRET_SENTINEL",
+        ));
+        assert!(matches!(
+            classify_decrypt_error(other.as_ref()),
+            ApiKeyResolveError::Transient(reason) if !reason.contains("SECRET_SENTINEL")
+        ));
+    }
+
+    #[test]
+    fn test_should_retry_with_context() {
+        let aws_error = |error_type: &str| -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(AwsApiError {
+                status: StatusCode::BAD_REQUEST,
+                error_type: error_type.to_string(),
+            })
+        };
+
+        assert!(should_retry_with_context(
+            aws_error("InvalidCiphertextException").as_ref()
+        ));
+        assert!(!should_retry_with_context(
+            aws_error("ThrottlingException").as_ref()
+        ));
+        assert!(should_retry_with_context(
+            aws_error("AccessDeniedException").as_ref()
+        ));
+
+        let other: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        assert!(!should_retry_with_context(other.as_ref()));
+    }
+
+    #[test]
+    fn test_extract_secret_string_error_has_no_response_body() {
+        let v = serde_json::json!({ "SecretBinary": "SECRET_SENTINEL" });
+        let err = extract_secret_string(&v).expect_err("no SecretString");
+        assert!(!err.to_string().contains("SECRET_SENTINEL"));
     }
 
     #[test]
