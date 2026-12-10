@@ -79,7 +79,7 @@ impl Flusher {
         &self,
         retry_requests: Option<Vec<reqwest::RequestBuilder>>,
     ) -> Option<Vec<reqwest::RequestBuilder>> {
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!(
                 "PROXY_FLUSHER | Failed to resolve API key, dropping aggregated data and skipping flush."
             );

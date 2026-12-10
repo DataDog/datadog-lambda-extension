@@ -142,16 +142,11 @@ impl FlushingService {
         }
     }
 
-    /// Loads the API key in its own task, so the flushers find it loaded.
-    ///
-    /// The factory resets its loading flag only after the load completes. A
-    /// flush future dropped by its deadline in the middle of a load would leave
-    /// every later caller waiting forever. Waiting on the task is cancel-safe.
+    /// Loads the API key before a bounded flush. The metrics flushers read
+    /// the key through the factory directly, so they must not own its first
+    /// load. See [`get_api_key`](crate::flushing::get_api_key).
     async fn load_api_key(&self) {
-        let factory = Arc::clone(&self.api_key_factory);
-        if let Err(e) = tokio::spawn(async move { factory.get_api_key().await }).await {
-            error!("FLUSHING_SERVICE | API key load failed: {e}");
-        }
+        crate::flushing::get_api_key(&self.api_key_factory).await;
     }
 
     /// Returns `true` if any flush operation is still pending.

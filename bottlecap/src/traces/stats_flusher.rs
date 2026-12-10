@@ -61,7 +61,7 @@ impl StatsFlusher {
             return None;
         }
 
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!("STATS | Skipping flushing stats: Failed to resolve API key");
             // No API key means we can't send - don't retry as it won't help
             return None;
@@ -569,6 +569,77 @@ mod tests {
             SendResult::Retriable,
             "transport failure should stay eligible for redrive"
         );
+    }
+
+    /// A key reload that starts on a later batch and is cut by a flush
+    /// deadline must not stop later reloads.
+    #[tokio::test]
+    async fn reload_cut_by_deadline_on_later_batch_does_not_stop_reloads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start_async().await;
+        let old_key = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/v0.2/stats")
+                    .header("DD-API-KEY", "key-1");
+                then.status(202).delay(Duration::from_millis(100));
+            })
+            .await;
+        let new_key = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/v0.2/stats")
+                    .header("DD-API-KEY", "key-2");
+                then.status(202);
+            })
+            .await;
+        // Load 1 is fast, load 2 (the first reload) is slow, later loads are fast.
+        let loads = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(ApiKeyFactory::new_from_resolver(
+            Arc::new(move || {
+                let load = loads.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match load {
+                        0 => Some("key-1".to_string()),
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            Some("key-2".to_string())
+                        }
+                        _ => Some("key-2".to_string()),
+                    }
+                })
+            }),
+            Some(Duration::from_millis(50)),
+        ));
+        let config = Arc::new(Config::default());
+        let aggregator = Arc::new(Mutex::new(StatsAggregator::new_with_concentrator(
+            StatsConcentratorService::new(Arc::clone(&config)).1,
+        )));
+        let flusher = StatsFlusher::new(
+            factory,
+            aggregator,
+            config,
+            create_client(None, None, false).expect("client should build"),
+            format!("{}/api/v0.2/stats", server.url("")),
+        );
+        let batch = || vec![pb::ClientStatsPayload::default()];
+
+        // Batch 1 sends with key-1 for 100 ms, so batch 2 starts the slow
+        // reload, and the deadline cuts it.
+        let bounded = tokio::time::timeout(Duration::from_millis(300), async {
+            flusher.send(batch()).await;
+            flusher.send(batch()).await;
+        })
+        .await;
+        assert!(bounded.is_err(), "the deadline must cut the reload");
+        old_key.assert_hits_async(1).await;
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::timeout(Duration::from_secs(5), flusher.send(batch()))
+            .await
+            .expect("send must finish");
+        new_key.assert_hits_async(1).await;
     }
 
     /// Runs one `send` round against a mock returning `status` and returns
