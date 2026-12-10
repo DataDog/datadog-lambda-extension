@@ -293,6 +293,20 @@ impl BottlecapProcess {
         self.stdout().contains(needle) || self.stderr().contains(needle)
     }
 
+    /// Poll until the log contains `needle`, giving up after `deadline`.
+    /// Returns whether it was found. See the log-line rule in `HARNESS.md`.
+    pub async fn wait_for_log(&self, needle: &str, deadline: Instant) -> bool {
+        loop {
+            if self.log_contains(needle) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Lines of stderr that report a Rust panic. Dev builds unwind and keep
     /// running; release builds abort. Both print `panicked at`.
     pub fn panic_lines(&self) -> Vec<String> {

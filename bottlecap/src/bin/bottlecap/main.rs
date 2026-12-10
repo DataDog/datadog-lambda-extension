@@ -304,7 +304,7 @@ fn create_api_key_factory(
     let client = client.clone();
     let api_key_secret_reload_interval = config.ext.api_key_secret_reload_interval;
 
-    Arc::new(ApiKeyFactory::new_from_resolver(
+    Arc::new(ApiKeyFactory::new_from_fallible_resolver(
         Arc::new(move || {
             let config = Arc::clone(&config);
             let aws_config = Arc::clone(&aws_config);
