@@ -1,11 +1,13 @@
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::logs::{aggregator::Aggregator, constants};
 
 #[derive(Debug)]
 pub enum AggregatorCommand {
     InsertBatch(Vec<String>),
+    /// Counts logs the processor truncated, reported once at the next flush.
+    CountTruncated(usize),
     GetBatches(oneshot::Sender<Vec<Vec<u8>>>),
     Shutdown,
 }
@@ -21,6 +23,13 @@ impl AggregatorHandle {
         logs: Vec<String>,
     ) -> Result<(), mpsc::error::SendError<AggregatorCommand>> {
         self.tx.send(AggregatorCommand::InsertBatch(logs))
+    }
+
+    pub fn count_truncated(
+        &self,
+        count: usize,
+    ) -> Result<(), mpsc::error::SendError<AggregatorCommand>> {
+        self.tx.send(AggregatorCommand::CountTruncated(count))
     }
 
     pub async fn get_batches(&self) -> Result<Vec<Vec<u8>>, String> {
@@ -41,6 +50,7 @@ impl AggregatorHandle {
 
 pub struct AggregatorService {
     aggregator: Aggregator,
+    truncated: usize,
     rx: mpsc::UnboundedReceiver<AggregatorCommand>,
 }
 
@@ -51,7 +61,6 @@ impl AggregatorService {
         Self::new(
             constants::MAX_BATCH_ENTRIES_SIZE,
             constants::MAX_CONTENT_SIZE_BYTES,
-            constants::MAX_LOG_SIZE_BYTES,
         )
     }
 
@@ -59,16 +68,15 @@ impl AggregatorService {
     pub fn new(
         max_batch_entries_size: usize,
         max_content_size_bytes: usize,
-        max_log_size_bytes: usize,
     ) -> (Self, AggregatorHandle) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let aggregator = Aggregator::new(
-            max_batch_entries_size,
-            max_content_size_bytes,
-            max_log_size_bytes,
-        );
+        let aggregator = Aggregator::new(max_batch_entries_size, max_content_size_bytes);
 
-        let service = Self { aggregator, rx };
+        let service = Self {
+            aggregator,
+            truncated: 0,
+            rx,
+        };
         let handle = AggregatorHandle { tx };
 
         (service, handle)
@@ -78,27 +86,52 @@ impl AggregatorService {
         debug!("Logs aggregator service started");
 
         while let Some(command) = self.rx.recv().await {
-            match command {
-                AggregatorCommand::InsertBatch(logs) => {
-                    self.aggregator.add_batch(logs);
-                }
-                AggregatorCommand::GetBatches(response_tx) => {
-                    let mut batches = Vec::new();
-                    let mut current_batch = self.aggregator.get_batch();
-                    while !current_batch.is_empty() {
-                        batches.push(current_batch);
-                        current_batch = self.aggregator.get_batch();
-                    }
-                    if response_tx.send(batches).is_err() {
-                        error!("Failed to send logs flush response - receiver dropped");
-                    }
-                }
-                AggregatorCommand::Shutdown => {
-                    debug!("Logs aggregator service shutting down");
-                    break;
-                }
+            if !self.handle_command(command) {
+                debug!("Logs aggregator service shutting down");
+                break;
             }
         }
+    }
+
+    /// Applies one command. Returns `false` on `Shutdown`.
+    fn handle_command(&mut self, command: AggregatorCommand) -> bool {
+        match command {
+            AggregatorCommand::InsertBatch(logs) => {
+                self.aggregator.add_batch(logs);
+            }
+            AggregatorCommand::CountTruncated(count) => {
+                self.truncated += count;
+            }
+            AggregatorCommand::GetBatches(response_tx) => {
+                let mut batches = Vec::new();
+                let mut current_batch = self.aggregator.get_batch();
+                while !current_batch.is_empty() {
+                    batches.push(current_batch);
+                    current_batch = self.aggregator.get_batch();
+                }
+                self.report_oversized();
+                if response_tx.send(batches).is_err() {
+                    error!("Failed to send logs flush response - receiver dropped");
+                }
+            }
+            AggregatorCommand::Shutdown => return false,
+        }
+        true
+    }
+
+    /// Logs one summary line for the logs truncated or dropped since the last flush, and
+    /// resets both counts. Counted instead of logged per item: the extension ingests its own
+    /// logs. Returns `(truncated, dropped)`.
+    fn report_oversized(&mut self) -> (usize, usize) {
+        let truncated = std::mem::take(&mut self.truncated);
+        let dropped = self.aggregator.take_dropped();
+        if truncated > 0 || dropped > 0 {
+            warn!(
+                "LOGS | Since the last flush: truncated {truncated} logs to {} bytes, dropped {dropped} logs too large for any payload. The counts can include the same log.",
+                constants::MAX_LOG_SIZE_BYTES
+            );
+        }
+        (truncated, dropped)
     }
 }
 
@@ -147,5 +180,42 @@ mod tests {
         service_handle
             .await
             .expect("Aggregator service task failed");
+    }
+
+    /// Fails before the fix: the 6 MiB log stayed at the head of the queue and every flush was empty.
+    #[tokio::test]
+    async fn test_log_too_large_for_any_payload_does_not_block_later_logs() {
+        let (service, handle) = AggregatorService::default();
+        tokio::spawn(async move { service.run().await });
+
+        handle
+            .insert_batch(vec![
+                format!("\"{}\"", "a".repeat(6 * 1_024 * 1_024)),
+                "\"after\"".to_string(),
+            ])
+            .unwrap();
+        handle.count_truncated(1).unwrap();
+
+        let batches = handle.get_batches().await.unwrap();
+        assert_eq!(batches, vec![br#"["after"]"#.to_vec()]);
+        assert!(handle.get_batches().await.unwrap().is_empty());
+        handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_report_oversized_counts_and_resets() {
+        let (mut service, handle) = AggregatorService::new(10, 64);
+        handle.count_truncated(2).unwrap();
+        handle.count_truncated(1).unwrap();
+        handle
+            .insert_batch(vec![format!("\"{}\"", "a".repeat(100))])
+            .unwrap();
+        while let Ok(command) = service.rx.try_recv() {
+            assert!(service.handle_command(command));
+        }
+        assert!(service.aggregator.get_batch().is_empty());
+
+        assert_eq!(service.report_oversized(), (3, 1));
+        assert_eq!(service.report_oversized(), (0, 0));
     }
 }
