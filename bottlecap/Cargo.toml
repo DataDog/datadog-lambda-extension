@@ -127,6 +127,8 @@ serial_test = "3.1"
 tempfile = "3.20"
 # fault-intake test harness: decode the `datadog-protos` metrics payloads
 protobuf = { version = "3.7", default-features = false }
+# Hot-path benchmark suite under `benches/`. See `benches/README.md`.
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 # Shared mock APM intake for the APM / DSM integration tests. Ungated so the
 # tests run in every feature set.
 datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "19df75f54a17fe98d02163a737a7c91f490cb51f" }
@@ -134,16 +136,48 @@ datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components"
 [build-dependencies]
 # No external dependencies needed for the build script
 
+[lib]
+# `cargo bench` runs only the criterion targets under `benches/`, not the
+# libtest harness of the library and the binaries.
+bench = false
+
 [[bin]]
 name = "bottlecap"
+bench = false
 
 [[bin]]
 name = "bottlecap-test-mode"
 required-features = ["test-mode"]
+bench = false
+
+[[bench]]
+name = "logs"
+harness = false
+
+[[bench]]
+name = "traces"
+harness = false
+
+[[bench]]
+name = "invocation"
+harness = false
+
+[[bench]]
+name = "enhanced_metrics"
+harness = false
+
+[[bench]]
+name = "config"
+harness = false
+
+[[bench]]
+name = "init"
+harness = false
 
 [[bin]]
 name = "mock-intake"
 required-features = ["mock-intake"]
+bench = false
 
 [profile.dev]
 debug = true   # same as debuginfo=2 and no stripping

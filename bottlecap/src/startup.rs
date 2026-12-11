@@ -76,6 +76,41 @@ fn build_tag_replace_rules(config: &Config) -> Vec<ReplaceRule> {
         })
 }
 
+/// The trace processor `build_trace_agent` wires into the trace agent.
+#[doc(hidden)]
+#[must_use]
+pub fn build_trace_processor(config: &Config) -> trace_processor::ServerlessTraceProcessor {
+    let obfuscation_config = obfuscation_config::ObfuscationConfig {
+        tag_replace_rules: build_tag_replace_rules(config),
+        http: obfuscation_config::HttpConfig {
+            remove_path_digits: config.apm_config_obfuscation_http_remove_paths_with_digits,
+            remove_query_string: config.apm_config_obfuscation_http_remove_query_string,
+        },
+        ..Default::default()
+    };
+
+    if let Some(message) = config.ext.legacy_error_sampler_warning() {
+        warn!("{message}");
+    }
+    let error_tps = config.ext.error_sampler_target_tps();
+
+    // One-time startup warning: the feature only widens rescue eligibility, it
+    // does not change the rescue budget.
+    let error_rare_sample_tracer_drop =
+        trace_processor::error_rare_sample_tracer_drop_enabled(config);
+    if error_rare_sample_tracer_drop && error_tps <= 0.0 {
+        warn!(
+            "DD_APM_FEATURES includes error_rare_sample_tracer_drop, but error trace rescue is disabled (effective DD_APM_ERROR_TPS {error_tps}): errored traces dropped by the tracer will not be rescued"
+        );
+    }
+
+    trace_processor::ServerlessTraceProcessor {
+        obfuscation_config: Arc::new(obfuscation_config),
+        error_sampler: trace_processor::new_error_sampler(error_tps),
+        error_rare_sample_tracer_drop,
+    }
+}
+
 /// Builds the full trace-processing pipeline (trace + stats + proxy
 /// aggregators, services, flushers) and the [`trace_agent::TraceAgent`] that
 /// owns the HTTP listener. Spawns the aggregator/concentrator/dedup services
@@ -150,35 +185,7 @@ pub fn build_trace_agent(
         trace_http_client,
     ));
 
-    let obfuscation_config = obfuscation_config::ObfuscationConfig {
-        tag_replace_rules: build_tag_replace_rules(config),
-        http: obfuscation_config::HttpConfig {
-            remove_path_digits: config.apm_config_obfuscation_http_remove_paths_with_digits,
-            remove_query_string: config.apm_config_obfuscation_http_remove_query_string,
-        },
-        ..Default::default()
-    };
-
-    if let Some(message) = config.ext.legacy_error_sampler_warning() {
-        warn!("{message}");
-    }
-    let error_tps = config.ext.error_sampler_target_tps();
-
-    // One-time startup warning: the feature only widens rescue eligibility, it
-    // does not change the rescue budget.
-    let error_rare_sample_tracer_drop =
-        trace_processor::error_rare_sample_tracer_drop_enabled(config);
-    if error_rare_sample_tracer_drop && error_tps <= 0.0 {
-        warn!(
-            "DD_APM_FEATURES includes error_rare_sample_tracer_drop, but error trace rescue is disabled (effective DD_APM_ERROR_TPS {error_tps}): errored traces dropped by the tracer will not be rescued"
-        );
-    }
-
-    let trace_processor = Arc::new(trace_processor::ServerlessTraceProcessor {
-        obfuscation_config: Arc::new(obfuscation_config),
-        error_sampler: trace_processor::new_error_sampler(error_tps),
-        error_rare_sample_tracer_drop,
-    });
+    let trace_processor = Arc::new(build_trace_processor(config));
 
     let (span_dedup_service, span_dedup_handle) = span_dedup_service::DedupService::new();
     tokio::spawn(span_dedup_service.run());

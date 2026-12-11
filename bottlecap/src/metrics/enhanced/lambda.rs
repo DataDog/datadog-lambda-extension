@@ -67,7 +67,9 @@ impl Lambda {
             .insert(String::from("durable_function"), String::from("true"));
     }
 
-    fn get_dynamic_value_tags(&self) -> Option<SortedTags> {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn get_dynamic_value_tags(&self) -> Option<SortedTags> {
         let vec_tags: Vec<String> = self
             .dynamic_value_tags
             .iter()
