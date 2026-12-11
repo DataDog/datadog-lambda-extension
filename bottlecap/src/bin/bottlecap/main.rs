@@ -746,9 +746,60 @@ async fn extension_loop_active(
         metrics_aggregator_handle.clone(),
         dsm_processor.clone(),
     );
-    handle_next_invocation(next_lambda_response, &invocation_processor_handle).await;
+    let mut maybe_shutdown_event =
+        handle_next_invocation(next_lambda_response, &invocation_processor_handle).await;
     loop {
-        let maybe_shutdown_event;
+        // Checked first, so a SHUTDOWN on the first /next exits without waiting for an invocation.
+        if let NextEventResponse::Shutdown { .. } = maybe_shutdown_event {
+            // Stop the Telemetry API listener, then let the logs agent drain. The agent sends the
+            // Tombstone only after it has forwarded every telemetry event to the event bus.
+            telemetry_listener_cancel_token.cancel();
+            logs_agent_cancel_token.cancel();
+
+            // Drop the event bus sender to allow the channel to close properly
+            drop(event_bus_tx);
+
+            // Redrive/block on any failed payloads
+            flushing_service.await_handles().await;
+            // Wait for the Tombstone from the logs agent to ensure all events are processed
+            wait_for_tombstone_event(
+                &mut event_bus,
+                &invocation_processor_handle,
+                appsec_processor.clone(),
+                tags_provider.clone(),
+                trace_processor.clone(),
+                trace_agent_channel.clone(),
+                stats_concentrator.clone(),
+                300,
+            )
+            .await;
+
+            // Cancel background services
+            cancel_background_services(
+                api_runtime_proxy_shutdown_signal.as_ref(),
+                otlp_cancel_token.as_ref(),
+                &trace_agent_shutdown_token,
+                &dogstatsd_cancel_token,
+                &telemetry_listener_cancel_token,
+                &lifecycle_listener_shutdown_token,
+            );
+
+            // Final flush - this is our last opportunity to send data before shutdown
+            flushing_service.flush_blocking_final().await;
+
+            // Even though we're shutting down, we need to reset the flush interval to prevent any future flushes
+            race_flush_interval.reset();
+
+            // Shutdown aggregator services
+            if let Err(e) = logs_aggregator_handle.shutdown() {
+                error!("Failed to shutdown logs aggregator: {e}");
+            }
+            if let Err(e) = trace_aggregator_handle.shutdown() {
+                error!("Failed to shutdown trace aggregator: {e}");
+            }
+
+            return Ok(());
+        }
 
         let current_flush_decision = flush_control.evaluate_flush_decision();
         match current_flush_decision {
@@ -825,57 +876,6 @@ async fn extension_loop_active(
                     }
                 }
             }
-        }
-
-        if let NextEventResponse::Shutdown { .. } = maybe_shutdown_event {
-            // Stop the Telemetry API listener, then let the logs agent drain. The agent sends the
-            // Tombstone only after it has forwarded every telemetry event to the event bus.
-            telemetry_listener_cancel_token.cancel();
-            logs_agent_cancel_token.cancel();
-
-            // Drop the event bus sender to allow the channel to close properly
-            drop(event_bus_tx);
-
-            // Redrive/block on any failed payloads
-            flushing_service.await_handles().await;
-            // Wait for the Tombstone from the logs agent to ensure all events are processed
-            wait_for_tombstone_event(
-                &mut event_bus,
-                &invocation_processor_handle,
-                appsec_processor.clone(),
-                tags_provider.clone(),
-                trace_processor.clone(),
-                trace_agent_channel.clone(),
-                stats_concentrator.clone(),
-                300,
-            )
-            .await;
-
-            // Cancel background services
-            cancel_background_services(
-                api_runtime_proxy_shutdown_signal.as_ref(),
-                otlp_cancel_token.as_ref(),
-                &trace_agent_shutdown_token,
-                &dogstatsd_cancel_token,
-                &telemetry_listener_cancel_token,
-                &lifecycle_listener_shutdown_token,
-            );
-
-            // Final flush - this is our last opportunity to send data before shutdown
-            flushing_service.flush_blocking_final().await;
-
-            // Even though we're shutting down, we need to reset the flush interval to prevent any future flushes
-            race_flush_interval.reset();
-
-            // Shutdown aggregator services
-            if let Err(e) = logs_aggregator_handle.shutdown() {
-                error!("Failed to shutdown logs aggregator: {e}");
-            }
-            if let Err(e) = trace_aggregator_handle.shutdown() {
-                error!("Failed to shutdown trace aggregator: {e}");
-            }
-
-            return Ok(());
         }
     }
 }
