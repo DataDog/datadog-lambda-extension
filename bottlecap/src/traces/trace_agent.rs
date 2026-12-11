@@ -35,7 +35,6 @@ use crate::{
     tags::{self, provider},
     traces::{
         INVOCATION_SPAN_RESOURCE,
-        passthrough::{FLAG_CONFIG_PATH, Passthrough},
         proxy_aggregator::{self, ProxyRequest},
         span_dedup::DedupKey,
         span_dedup_service::DedupHandle,
@@ -162,6 +161,12 @@ pub struct ProxyState {
 /// `RequestBodyLimitLayer` on its sub-router.
 pub trait RouterExtension: Send + Sync {
     fn extend(&self, router: Router) -> Result<Router, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Paths to list in `/info` so tracers and wrappers can detect them.
+    /// Defaults to none.
+    fn endpoints(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Barrier over the forwarder tasks that move accepted payloads from the
@@ -266,15 +271,11 @@ pub struct TraceAgent {
     ingest_barrier: IngestBarrier,
     stats_concentrator: StatsConcentratorHandle,
     span_deduper: DedupHandle,
-    /// `None` when the caller wants no extra routes. See
-    /// [`TraceAgent::with_router_extension`].
-    router_extension: Option<Arc<dyn RouterExtension>>,
+    /// Applied in order. See [`TraceAgent::with_router_extension`].
+    router_extensions: Vec<Arc<dyn RouterExtension>>,
     /// `None` when the caller wants the default port. See
     /// [`TraceAgent::with_receiver_port`].
     receiver_port: Option<u16>,
-    /// Routes forwarded to Datadog with the API key. See
-    /// [`TraceAgent::with_passthrough`].
-    passthrough: Option<Passthrough>,
 }
 
 #[derive(Clone, Copy)]
@@ -371,27 +372,18 @@ impl TraceAgent {
             shutdown_token: CancellationToken::new(),
             stats_concentrator,
             span_deduper,
-            router_extension: None,
+            router_extensions: Vec::new(),
             receiver_port: None,
-            passthrough: None,
         }
     }
 
-    /// Adds the pass-through routes (for example feature flag config), which
-    /// forward to Datadog right away with the resolved API key.
-    #[must_use]
-    pub fn with_passthrough(mut self, passthrough: Passthrough) -> Self {
-        self.passthrough = Some(passthrough);
-        self
-    }
-
-    /// Attaches a [`RouterExtension`] that will be applied to the
+    /// Adds a [`RouterExtension`] that will be applied to the
     /// fully-assembled production router before the outer fallback and
-    /// body-limit layers. Without this call, the agent exposes only its
-    /// production routes.
+    /// body-limit layers. Extensions apply in the order they were added.
+    /// Without this call, the agent exposes only its production routes.
     #[must_use]
     pub fn with_router_extension(mut self, extension: Arc<dyn RouterExtension>) -> Self {
-        self.router_extension = Some(extension);
+        self.router_extensions.push(extension);
         self
     }
 
@@ -539,9 +531,15 @@ impl TraceAgent {
             .layer(RequestBodyLimitLayer::new(EVP_PROXY_REQUEST_BODY_LIMIT))
             .with_state(proxy_state);
 
-        let has_passthrough = self.passthrough.is_some();
-        let info_router =
-            Router::new().route(INFO_ENDPOINT_PATH, any(move || Self::info(has_passthrough)));
+        let extension_endpoints: Vec<&'static str> = self
+            .router_extensions
+            .iter()
+            .flat_map(|extension| extension.endpoints().iter().copied())
+            .collect();
+        let info_router = Router::new().route(
+            INFO_ENDPOINT_PATH,
+            any(move || Self::info(extension_endpoints.clone())),
+        );
 
         let mut router = Router::new()
             .merge(trace_router)
@@ -550,11 +548,7 @@ impl TraceAgent {
             .merge(evp_proxy_router)
             .merge(info_router);
 
-        if let Some(passthrough) = &self.passthrough {
-            router = router.merge(passthrough.clone().router());
-        }
-
-        if let Some(extension) = &self.router_extension {
+        for extension in &self.router_extensions {
             router = extension.extend(router)?;
         }
 
@@ -741,7 +735,7 @@ impl TraceAgent {
     }
 
     #[allow(clippy::unused_async)]
-    async fn info(has_passthrough: bool) -> Response {
+    async fn info(extension_endpoints: Vec<&'static str>) -> Response {
         let mut endpoints = vec![
             V4_TRACE_ENDPOINT_PATH,
             V5_TRACE_ENDPOINT_PATH,
@@ -760,9 +754,7 @@ impl TraceAgent {
             DEBUGGER_DIAGNOSTICS_ENDPOINT_PATH,
         ];
         // Only advertised when the route is registered, so tracers and wrappers can detect it.
-        if has_passthrough {
-            endpoints.push(FLAG_CONFIG_PATH);
-        }
+        endpoints.extend(extension_endpoints);
         let response_json = json!(
             {
                 "endpoints": endpoints,
@@ -1133,12 +1125,16 @@ mod tests {
     use crate::{
         LAMBDA_RUNTIME_SLUG, config,
         traces::{
-            span_dedup_service::DedupService, stats_concentrator_service::StatsConcentratorService,
-            trace_aggregator::OwnedTracerHeaderTags, trace_aggregator_service::AggregatorService,
+            passthrough::{FLAG_CONFIG_PATH, Passthrough},
+            span_dedup_service::DedupService,
+            stats_concentrator_service::StatsConcentratorService,
+            trace_aggregator::OwnedTracerHeaderTags,
+            trace_aggregator_service::AggregatorService,
         },
     };
     use axum::body::Body;
     use axum::http::{HeaderMap, HeaderName, HeaderValue, Request};
+    use dogstatsd::api_key::ApiKeyFactory;
     use libdd_common::Endpoint;
     use libdd_trace_obfuscation::obfuscation_config::ObfuscationConfig;
     use libdd_trace_utils::{
@@ -1397,6 +1393,52 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
+    /// The pass-through and the test-mode flush extension are both registered
+    /// this way, so a second extension must not replace the first.
+    #[tokio::test]
+    async fn with_router_extension_applies_every_extension() {
+        let config = Arc::new(config::Config::default());
+        let passthrough = Passthrough::new(
+            &config,
+            Arc::new(ApiKeyFactory::new("test-key")),
+            crate::http::get_client_without_redirects(&config).expect("client"),
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let agent = build_test_agent()
+            .with_router_extension(Arc::new(passthrough))
+            .with_router_extension(Arc::new(SpyExtension {
+                hits: Arc::clone(&hits),
+            }));
+        let router = agent.make_router().expect("make_router");
+
+        let spy = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spy")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+        // The flag config route is GET only: 405 shows it is registered
+        // without sending a request to Datadog.
+        let flag_config = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(FLAG_CONFIG_PATH)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("route response");
+
+        assert_eq!(spy.status(), StatusCode::NO_CONTENT);
+        assert_eq!(flag_config.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
     #[tokio::test]
     async fn make_router_propagates_extension_error() {
         let agent = build_test_agent().with_router_extension(Arc::new(FailingExtension));
@@ -1435,7 +1477,7 @@ mod tests {
     /// slash; agentless flag discovery needs both identity headers.
     #[tokio::test]
     async fn info_advertises_evp_proxy_for_feature_flags() {
-        let response = TraceAgent::info(false).await;
+        let response = TraceAgent::info(Vec::new()).await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("info body");
@@ -1517,7 +1559,7 @@ mod tests {
             Arc::new(dogstatsd::api_key::ApiKeyFactory::new("test-key")),
             reqwest::Client::new(),
         );
-        let agent = build_test_agent().with_passthrough(passthrough);
+        let agent = build_test_agent().with_router_extension(Arc::new(passthrough));
         assert!(info_endpoints(agent).await.contains(&path.to_string()));
     }
 
