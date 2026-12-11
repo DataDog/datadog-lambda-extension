@@ -134,6 +134,8 @@ async fn main() -> anyhow::Result<()> {
 
     let step_start_time = Instant::now();
     prepare_client_provider()?;
+    cold_start_durations.prepare_client_provider_ms = elapsed_ms(step_start_time);
+    let step_start_time = Instant::now();
     let client = create_reqwest_client_builder()
         .map_err(|e| anyhow::anyhow!("Failed to create client builder: {e:?}"))?
         .no_proxy()
@@ -181,8 +183,10 @@ async fn main() -> anyhow::Result<()> {
     // Build one shared reqwest::Client for metrics, logs, trace proxy flushing, and calls to
     // Datadog APIs (e.g. delegated auth). reqwest::Client is Arc-based internally, so cloning
     // just increments a refcount and shares the connection pool.
+    let step_start_time = Instant::now();
     let shared_client = bottlecap::http::get_client(&config);
     let api_key_factory = create_api_key_factory(&config, &aws_config, &shared_client);
+    cold_start_durations.create_shared_client_ms = elapsed_ms(step_start_time);
 
     let step_start_time = Instant::now();
     let (response, register_extension_ms) = response
@@ -455,6 +459,7 @@ async fn extension_loop_active(
         }
     };
 
+    let step_start_time = Instant::now();
     let bottlecap::startup::TraceAgentPipeline {
         trace_tx: trace_agent_channel,
         trace_flusher,
@@ -474,6 +479,7 @@ async fn extension_loop_active(
         Arc::clone(&proxy_aggregator),
         trace_listener,
     );
+    cold_start_durations.start_trace_agent_ms = elapsed_ms(step_start_time);
 
     let api_runtime_proxy_shutdown_signal = start_api_runtime_proxy(
         config,
