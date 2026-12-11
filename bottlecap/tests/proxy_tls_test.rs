@@ -72,6 +72,7 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
 /// the TLS handshake, so a test can check the request target the client serialized
 /// inside the tunnel.
 async fn tls_front(intake: SocketAddr) -> (u16, Arc<Mutex<Vec<String>>>) {
+    // Keep in sync with `traces::http_client::ensure_crypto_provider_initialized`, which is `pub(crate)`.
     #[cfg(feature = "fips")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     #[cfg(not(feature = "fips"))]
