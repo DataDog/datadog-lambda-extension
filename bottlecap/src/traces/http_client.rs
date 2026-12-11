@@ -41,6 +41,9 @@ type InnerClient = GenericHttpClient<
 /// This wrapper clears the "proxied" flag for `https` destinations. That is only correct
 /// while the proxy uses `Intercept::Https`, under which every `https` destination is
 /// tunnelled. Plain `http` destinations are unchanged.
+///
+/// It also bounds each connect, TLS and CONNECT included, by
+/// [`CONNECT_TIMEOUT`](crate::http::CONNECT_TIMEOUT).
 #[derive(Clone, Debug)]
 struct TunnelConnector<C> {
     inner: C,
@@ -49,6 +52,7 @@ struct TunnelConnector<C> {
 impl<C> tower_service::Service<http::Uri> for TunnelConnector<C>
 where
     C: tower_service::Service<http::Uri>,
+    C::Error: From<std::io::Error>,
     C::Future: Send + 'static,
 {
     type Response = TunnelStream<C::Response>;
@@ -68,8 +72,9 @@ where
         let tunnelled = dst.scheme() == Some(&http::uri::Scheme::HTTPS);
         let connecting = self.inner.call(dst);
         Box::pin(async move {
-            connecting
+            tokio::time::timeout(crate::http::CONNECT_TIMEOUT, connecting)
                 .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
                 .map(|inner| TunnelStream { inner, tunnelled })
         })
     }
@@ -453,6 +458,45 @@ mod tests {
     use tempfile::NamedTempFile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    /// A connector whose connect never completes. This is deterministic, unlike
+    /// a non-routable address or a full accept backlog, which depend on the host
+    /// network stack.
+    struct NeverConnects;
+
+    impl tower_service::Service<http::Uri> for NeverConnects {
+        type Response = ();
+        type Error = std::io::Error;
+        type Future = std::future::Pending<Result<(), std::io::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _dst: http::Uri) -> Self::Future {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_gives_up_after_connect_timeout() {
+        use tower_service::Service;
+        let mut connector = TunnelConnector {
+            inner: NeverConnects,
+        };
+        let start = tokio::time::Instant::now();
+        let result = connector
+            .call(http::Uri::from_static("https://intake.example"))
+            .await;
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), crate::http::CONNECT_TIMEOUT);
+    }
 
     const TEST_CA_CERT_PEM: &str = r"
 -----BEGIN CERTIFICATE-----

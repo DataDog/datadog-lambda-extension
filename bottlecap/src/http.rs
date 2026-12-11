@@ -11,6 +11,10 @@ use std::sync::Arc;
 use std::{collections::HashMap, error::Error, fs::File, io::BufReader};
 use tracing::{debug, error, warn};
 
+/// Connect timeout for the clients that send to Datadog. Without one, an
+/// unreachable intake holds each try for the whole request timeout.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[must_use]
 pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
     build_client(config, true).unwrap_or_else(|e| {
@@ -18,8 +22,16 @@ pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
             "Unable to parse proxy configuration: {}, no proxy will be used",
             e
         );
-        //TODO this fallback doesn't respect the flush timeout
-        reqwest::Client::new()
+        create_reqwest_client_builder()
+            .ok()
+            .and_then(|builder| {
+                builder
+                    .timeout(Duration::from_secs(config.flush_timeout))
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+                    .ok()
+            })
+            .unwrap_or_default()
     })
 }
 
@@ -33,6 +45,7 @@ pub fn get_client_without_redirects(config: &Arc<config::Config>) -> Option<reqw
             error!("Unable to parse proxy configuration: {e}, no proxy will be used");
             Ok::<_, Box<dyn Error>>(
                 create_reqwest_client_builder()?
+                    .connect_timeout(CONNECT_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
                     .build()?,
             )
@@ -47,6 +60,7 @@ fn build_client(
 ) -> Result<reqwest::Client, Box<dyn Error>> {
     let mut client = create_reqwest_client_builder()?
         .timeout(Duration::from_secs(config.flush_timeout))
+        .connect_timeout(CONNECT_TIMEOUT)
         // Disable connection pooling to avoid stale connections after Lambda freeze/resume.
         // The execution environment can be frozen for seconds to minutes between invocations;
         // pooled connections become stale during this time and fail on reuse, surfacing as

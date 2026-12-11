@@ -47,7 +47,7 @@ impl Flusher {
     }
 
     pub async fn flush(&self, batches: Option<Arc<Vec<Vec<u8>>>>) -> Vec<reqwest::RequestBuilder> {
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!("LOGS | Skipping flushing: Failed to resolve API key");
             return vec![];
         };

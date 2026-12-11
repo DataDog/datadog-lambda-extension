@@ -1,11 +1,14 @@
 //! `FlushingService` for coordinating flush operations across multiple flusher types.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error};
 
 use dogstatsd::{
     aggregator::{AggregatorHandle as MetricsAggregatorHandle, FlushResponse},
+    api_key::ApiKeyFactory,
     flusher::Flusher as MetricsFlusher,
 };
 
@@ -15,6 +18,73 @@ use crate::traces::{
     proxy_flusher::Flusher as ProxyFlusher, stats_flusher::StatsFlusher,
     trace_flusher::TraceFlusher,
 };
+
+/// Time kept free before an INVOKE deadline so the extension can still call `/next`.
+const INVOKE_MARGIN: Duration = Duration::from_millis(500);
+/// Time kept free before a SHUTDOWN deadline. No `/next` call follows.
+const SHUTDOWN_MARGIN: Duration = Duration::from_millis(200);
+/// Upper bound for one blocking flush, so an unreachable intake cannot hold
+/// the Invoke phase for the flushers' full retry time.
+const MAX_FLUSH_BUDGET: Duration = Duration::from_secs(5);
+/// A flush with less time than this is skipped.
+const MIN_FLUSH_BUDGET: Duration = Duration::from_millis(100);
+
+/// The deadline a blocking flush must end before. Deadlines are Unix epoch
+/// milliseconds from the Extensions API. When the deadline is not known, the
+/// flush gets [`MAX_FLUSH_BUDGET`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deadline {
+    /// The deadline of an INVOKE.
+    Invoke(Option<u64>),
+    /// The deadline of a SHUTDOWN.
+    Shutdown(Option<u64>),
+    /// No limit. Only for the test-mode binary, which has no deadline.
+    Unbounded,
+}
+
+impl Deadline {
+    /// Time a blocking flush may take at `now_ms`. Returns `None` when too
+    /// little time is left to flush.
+    fn budget(self, now_ms: u64) -> Option<Duration> {
+        let (deadline_ms, margin) = match self {
+            Self::Invoke(deadline_ms) => (deadline_ms, INVOKE_MARGIN),
+            Self::Shutdown(deadline_ms) => (deadline_ms, SHUTDOWN_MARGIN),
+            Self::Unbounded => return Some(Duration::MAX),
+        };
+        let Some(deadline_ms) = deadline_ms else {
+            return Some(MAX_FLUSH_BUDGET);
+        };
+        let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
+        let budget = remaining.saturating_sub(margin).min(MAX_FLUSH_BUDGET);
+        (budget >= MIN_FLUSH_BUDGET).then_some(budget)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Runs `flush` within the budget of `deadline`. A skipped flush leaves its
+/// data where it is and returns `false`. A flush that runs out of time drops
+/// the payloads it holds and returns `true`.
+async fn within_deadline(
+    deadline: Deadline,
+    what: &str,
+    flush: impl Future<Output = bool>,
+) -> bool {
+    let Some(budget) = deadline.budget(now_ms()) else {
+        debug!("FLUSHING_SERVICE | Skipping {what}, the deadline is too close");
+        return false;
+    };
+    tokio::time::timeout(budget, flush)
+        .await
+        .unwrap_or_else(|_| {
+            error!("FLUSHING_SERVICE | {what} did not finish in {budget:?}, dropping its payloads");
+            true
+        })
+}
 
 /// Service for coordinating flush operations across all flusher types.
 ///
@@ -38,6 +108,9 @@ pub struct FlushingService {
     // Metrics aggregator handle for getting data to flush
     metrics_aggr_handle: MetricsAggregatorHandle,
 
+    /// The flushers' API key factory, see [`load_api_key`](Self::load_api_key).
+    api_key_factory: Arc<ApiKeyFactory>,
+
     // Pending flush handles
     handles: FlushHandles,
 }
@@ -45,6 +118,7 @@ pub struct FlushingService {
 impl FlushingService {
     /// Creates a new `FlushingService` with the given flushers.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         logs_flusher: LogsFlusher,
         trace_flusher: Arc<TraceFlusher>,
@@ -53,6 +127,7 @@ impl FlushingService {
         metrics_flushers: Arc<Vec<MetricsFlusher>>,
         metrics_aggr_handle: MetricsAggregatorHandle,
         dsm_processor: Option<Arc<crate::traces::data_streams::DsmProcessor>>,
+        api_key_factory: Arc<ApiKeyFactory>,
     ) -> Self {
         Self {
             logs_flusher,
@@ -62,8 +137,16 @@ impl FlushingService {
             metrics_flushers,
             dsm_processor,
             metrics_aggr_handle,
+            api_key_factory,
             handles: FlushHandles::new(),
         }
+    }
+
+    /// Loads the API key before a bounded flush. The metrics flushers read
+    /// the key through the factory directly, so they must not own its first
+    /// load. See [`get_api_key`](crate::flushing::get_api_key).
+    async fn load_api_key(&self) {
+        crate::flushing::get_api_key(&self.api_key_factory).await;
     }
 
     /// Returns `true` if any flush operation is still pending.
@@ -156,8 +239,15 @@ impl FlushingService {
     /// # Returns
     ///
     /// Returns `true` if any flush operation encountered an error.
+    ///
+    /// Waits no longer than the budget of `deadline`, at most 5 s.
+    pub async fn await_handles(&mut self, deadline: Deadline) -> bool {
+        within_deadline(deadline, "redrive", self.await_handles_inner()).await
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub async fn await_handles(&mut self) -> bool {
+    async fn await_handles_inner(&mut self) -> bool {
+        self.load_api_key().await;
         let mut joinset = tokio::task::JoinSet::new();
         let mut flush_error = false;
 
@@ -304,8 +394,15 @@ impl FlushingService {
     ///
     /// Returns `true` when at least one flusher finished with payloads it could
     /// not deliver. See [`flush_blocking_inner`](Self::flush_blocking_inner).
-    pub async fn flush_blocking(&self) -> bool {
-        self.flush_blocking_inner(false).await
+    ///
+    /// Takes no longer than the budget of `deadline`, at most 5 s.
+    pub async fn flush_blocking(&self, deadline: Deadline) -> bool {
+        within_deadline(
+            deadline,
+            "flush",
+            Box::pin(self.flush_blocking_inner(false)),
+        )
+        .await
     }
 
     /// Performs a final blocking flush of all telemetry data before shutdown.
@@ -318,8 +415,15 @@ impl FlushingService {
     ///
     /// Returns `true` when at least one flusher finished with payloads it could
     /// not deliver. See [`flush_blocking_inner`](Self::flush_blocking_inner).
-    pub async fn flush_blocking_final(&self) -> bool {
-        self.flush_blocking_inner(true).await
+    ///
+    /// Takes no longer than the budget of `deadline`, at most 5 s.
+    pub async fn flush_blocking_final(&self, deadline: Deadline) -> bool {
+        within_deadline(
+            deadline,
+            "final flush",
+            Box::pin(self.flush_blocking_inner(true)),
+        )
+        .await
     }
 
     /// Internal implementation for blocking flush operations.
@@ -332,6 +436,7 @@ impl FlushingService {
     /// redrive them, so the return value is the only signal that data was
     /// drained without reaching the intake.
     async fn flush_blocking_inner(&self, force_stats: bool) -> bool {
+        self.load_api_key().await;
         // A failed handle means the aggregator task is gone and its buffered
         // metrics are lost, so report them as undelivered and continue with an
         // empty response rather than panicking: the release profile uses
@@ -411,5 +516,189 @@ impl std::fmt::Debug for FlushingService {
         f.debug_struct("FlushingService")
             .field("handles", &self.handles)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Config;
+    use crate::flushing::service::{
+        Deadline, FlushingService, MAX_FLUSH_BUDGET, MIN_FLUSH_BUDGET, now_ms, within_deadline,
+    };
+    use crate::lifecycle::invocation::processor_service::InvocationProcessorHandle;
+    use crate::logs::{aggregator_service::AggregatorService, flusher::LogsFlusher};
+    use crate::startup::build_trace_agent;
+    use crate::tags::provider::Provider as TagProvider;
+    use dogstatsd::{
+        aggregator::AggregatorService as MetricsAggregatorService, api_key::ApiKeyFactory,
+        constants::CONTEXTS, metric::EMPTY_TAGS,
+    };
+    use httpmock::prelude::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn invoke(in_ms: u64) -> Deadline {
+        Deadline::Invoke(Some(NOW + in_ms))
+    }
+
+    #[test]
+    fn invoke_budget_keeps_500ms_margin() {
+        assert_eq!(
+            invoke(2_000).budget(NOW),
+            Some(Duration::from_millis(1_500))
+        );
+    }
+
+    #[test]
+    fn shutdown_budget_keeps_200ms_margin() {
+        assert_eq!(
+            Deadline::Shutdown(Some(NOW + 2_000)).budget(NOW),
+            Some(Duration::from_millis(1_800))
+        );
+    }
+
+    #[test]
+    fn budget_is_capped() {
+        assert_eq!(invoke(900_000).budget(NOW), Some(MAX_FLUSH_BUDGET));
+        assert_eq!(
+            Deadline::Shutdown(Some(NOW + 900_000)).budget(NOW),
+            Some(MAX_FLUSH_BUDGET)
+        );
+    }
+
+    #[test]
+    fn unknown_deadline_gets_the_cap() {
+        assert_eq!(Deadline::Invoke(None).budget(NOW), Some(MAX_FLUSH_BUDGET));
+        assert_eq!(Deadline::Shutdown(None).budget(NOW), Some(MAX_FLUSH_BUDGET));
+        assert_eq!(Deadline::Unbounded.budget(NOW), Some(Duration::MAX));
+    }
+
+    #[test]
+    fn budget_skips_when_deadline_is_close_or_past() {
+        assert_eq!(invoke(50).budget(NOW), None);
+        assert_eq!(invoke(500).budget(NOW), None);
+        assert_eq!(invoke(0).budget(NOW), None);
+        assert_eq!(Deadline::Invoke(Some(NOW - 1_000)).budget(NOW), None);
+        assert_eq!(invoke(600).budget(NOW), Some(MIN_FLUSH_BUDGET));
+        assert_eq!(invoke(599).budget(NOW), None);
+        assert_eq!(
+            Deadline::Shutdown(Some(NOW + 300)).budget(NOW),
+            Some(MIN_FLUSH_BUDGET)
+        );
+        assert_eq!(Deadline::Shutdown(Some(NOW + 299)).budget(NOW), None);
+    }
+
+    #[tokio::test]
+    async fn flush_that_never_finishes_ends_within_budget() {
+        let start = Instant::now();
+        let dropped = within_deadline(
+            Deadline::Invoke(Some(now_ms() + 1_000)),
+            "flush",
+            std::future::pending::<bool>(),
+        )
+        .await;
+        assert!(dropped);
+        assert!(start.elapsed() < Duration::from_millis(750));
+    }
+
+    #[tokio::test]
+    async fn skipped_flush_is_not_polled() {
+        let dropped = within_deadline(Deadline::Invoke(Some(now_ms() + 100)), "flush", async {
+            panic!("a skipped flush must not run")
+        })
+        .await;
+        assert!(!dropped);
+    }
+
+    #[tokio::test]
+    async fn unbounded_flush_returns_its_result() {
+        assert!(within_deadline(Deadline::Unbounded, "flush", async { true }).await);
+        assert!(!within_deadline(Deadline::Unbounded, "flush", async { false }).await);
+    }
+
+    /// A flush that its deadline drops while the API key loads must not wedge
+    /// the key factory: a later flush still gets the key and sends.
+    #[tokio::test]
+    async fn flush_timed_out_during_key_load_does_not_block_later_flushes() {
+        let server = MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/v2/logs")
+                    .header("DD-API-KEY", "slow-key");
+                then.status(202);
+            })
+            .await;
+        let api_key_factory = Arc::new(ApiKeyFactory::new_from_resolver(
+            Arc::new(|| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Some("slow-key".to_string())
+                })
+            }),
+            None,
+        ));
+        let config = Arc::new(Config {
+            logs_config_logs_dd_url: server.base_url(),
+            logs_config_use_compression: false,
+            http_protocol: Some("http1".to_string()),
+            ..Config::default()
+        });
+        let client = crate::http::get_client(&config);
+        let tags_provider = Arc::new(TagProvider::new(
+            Arc::clone(&config),
+            crate::LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::new(),
+        ));
+        let (_, pipeline) = build_trace_agent(
+            &config,
+            &api_key_factory,
+            &tags_provider,
+            InvocationProcessorHandle::noop(),
+            None,
+            &client,
+            Arc::default(),
+            None,
+        );
+        let (logs_service, logs_handle) = AggregatorService::default();
+        tokio::spawn(logs_service.run());
+        let (metrics_service, metrics_handle) =
+            MetricsAggregatorService::new(EMPTY_TAGS, CONTEXTS).expect("metrics aggregator");
+        tokio::spawn(metrics_service.run());
+        let flushing_service = FlushingService::new(
+            LogsFlusher::new(
+                Arc::clone(&api_key_factory),
+                logs_handle.clone(),
+                Arc::clone(&config),
+                client,
+            ),
+            pipeline.trace_flusher,
+            pipeline.stats_flusher,
+            pipeline.proxy_flusher,
+            Arc::new(Vec::new()),
+            metrics_handle,
+            None,
+            api_key_factory,
+        );
+
+        // A 300 ms budget ends while the 400 ms key load runs.
+        let dropped = flushing_service
+            .flush_blocking(Deadline::Invoke(Some(now_ms() + 800)))
+            .await;
+        assert!(dropped, "the first flush must run out of time");
+
+        logs_handle
+            .insert_batch(vec![r#"{"message":"after the timeout"}"#.to_string()])
+            .expect("insert log");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            flushing_service.flush_blocking(Deadline::Unbounded),
+        )
+        .await
+        .expect("the key load never finished, so the flush waits forever");
+        mock.assert_async().await;
     }
 }
