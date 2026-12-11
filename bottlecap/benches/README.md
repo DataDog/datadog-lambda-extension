@@ -190,3 +190,6 @@ no behavior change:
 | `extension::telemetry::stitch` (module), `FragmentBuffer`, `Stitch`, `FragmentBuffer::stitch` | `logs/stitch` and the fixture test feed split bodies to the stitcher |
 | `logs::lambda::processor::is_oom_error` | `logs/oom_check` measures the 7-substring scan on its own |
 | `proc::{get_network_data, get_cpu_data, get_uptime, get_fd_max_data, get_fd_use_data, get_threads_max_data, get_threads_use_data}_from_path` | `enhanced_metrics` runs the `/proc` readers on fixture trees, so the bench works on macOS |
+| `metrics::enhanced::lambda::Lambda::get_dynamic_value_tags` | `enhanced_metrics/dynamic_tags/rebuild_3_tags` calls it directly |
+| `startup::build_trace_processor` (moved out of `build_trace_agent`) | the `traces` benches build the processor as production does, error sampler included |
+| `traces::trace_processor::inject_span_tags` (moved out of `ChunkProcessor::process`) | `traces/tag_injection` calls the production per-span tag loop |

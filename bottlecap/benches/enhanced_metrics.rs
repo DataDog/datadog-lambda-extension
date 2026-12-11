@@ -12,7 +12,6 @@ mod common;
 #[path = "../tests/fixtures/mod.rs"]
 mod fixtures;
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, BufRead};
@@ -24,7 +23,7 @@ use bottlecap::proc::{self, constants};
 use criterion::{Criterion, criterion_group, criterion_main};
 use dogstatsd::aggregator::AggregatorService;
 use dogstatsd::metric::{EMPTY_TAGS, Metric, MetricValue, SortedTags};
-use fixtures::invocation::{BASE_NS, INIT_TYPE, RUNTIME};
+use fixtures::invocation::{BASE_NS, RUNTIME};
 use regex::Regex;
 
 const PROC_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/proc");
@@ -258,21 +257,20 @@ fn per_invocation_reads(c: &mut Criterion) {
 fn dynamic_tags(c: &mut Criterion) {
     let mut g = c.benchmark_group("enhanced_metrics/dynamic_tags");
 
-    let tags: HashMap<String, String> = HashMap::from([
-        ("cold_start".to_string(), "false".to_string()),
-        ("runtime".to_string(), RUNTIME.to_string()),
-        ("init_type".to_string(), INIT_TYPE.to_string()),
-    ]);
-    // `Lambda::get_dynamic_value_tags`, `src/metrics/enhanced/lambda.rs`.
+    let rt = common::runtime();
+    let _guard = rt.enter();
+    let (service, handle) = AggregatorService::new(EMPTY_TAGS, 1024).expect("aggregator");
+    rt.spawn(service.run());
+    let mut lambda = Lambda::new(handle, common::config());
+    lambda.set_init_tags(false, false);
+    lambda.set_runtime_tag(RUNTIME);
+    lambda.set_durable_function_tag();
     g.bench_function("rebuild_3_tags", |b| {
-        b.iter(|| {
-            let vec_tags: Vec<String> = tags.iter().map(|(k, v)| format!("{k}:{v}")).collect();
-            SortedTags::parse(&vec_tags.join(",")).ok()
-        });
+        b.iter(|| lambda.get_dynamic_value_tags());
     });
 
     let cached = SortedTags::parse(&format!(
-        "cold_start:false,runtime:{RUNTIME},init_type:{INIT_TYPE}"
+        "cold_start:false,durable_function:true,runtime:{RUNTIME}"
     ))
     .ok();
     g.bench_function("cached_clone", |b| b.iter(|| cached.clone()));

@@ -13,12 +13,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bottlecap::config::Config;
+use bottlecap::startup::build_trace_processor;
 use bottlecap::traces::span_dedup::{DedupKey, Deduper};
 use bottlecap::traces::span_dedup_service::DedupService;
 use bottlecap::traces::stats_concentrator_service::StatsConcentratorService;
 use bottlecap::traces::stats_generator::StatsGenerator;
 use bottlecap::traces::trace_aggregator::SendDataBuilderInfo;
-use bottlecap::traces::trace_processor::{self, ServerlessTraceProcessor, TraceProcessor};
+use bottlecap::traces::trace_processor::{self, TraceProcessor};
 use criterion::measurement::WallTime;
 use criterion::{
     BatchSize, BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main,
@@ -29,7 +30,6 @@ use libdd_capabilities::http::{HttpClientCapability, HttpError};
 use libdd_capabilities::sleep::SleepCapability;
 use libdd_common::http_common;
 use libdd_trace_obfuscation::obfuscate::obfuscate_pb_span;
-use libdd_trace_obfuscation::obfuscation_config::{HttpConfig, ObfuscationConfig};
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::send_with_retry::{RetryBackoffType, RetryStrategy};
 use libdd_trace_utils::trace_utils;
@@ -51,29 +51,13 @@ fn make_config(edit: impl FnOnce(&mut Config)) -> Arc<Config> {
     Arc::new(config)
 }
 
-/// Built as `build_trace_agent` in `src/startup.rs` does, error sampler off.
-fn processor(config: &Config) -> ServerlessTraceProcessor {
-    ServerlessTraceProcessor {
-        obfuscation_config: Arc::new(ObfuscationConfig {
-            tag_replace_rules: bottlecap::startup::build_tag_replace_rules(config),
-            http: HttpConfig {
-                remove_path_digits: config.apm_config_obfuscation_http_remove_paths_with_digits,
-                remove_query_string: config.apm_config_obfuscation_http_remove_query_string,
-            },
-            ..Default::default()
-        }),
-        error_sampler: trace_processor::new_error_sampler(0.0),
-        error_rare_sample_tracer_drop: false,
-    }
-}
-
 /// One untimed `process_traces` call, for setup.
 fn process(
     config: &Arc<Config>,
     traces: Vec<Vec<pb::Span>>,
     body_len: usize,
 ) -> (Option<SendDataBuilderInfo>, TracerPayloadCollection) {
-    processor(config).process_traces(
+    build_trace_processor(config).process_traces(
         config.clone(),
         common::provider(config.clone()),
         fixtures::traces::header_tags(),
@@ -236,7 +220,7 @@ fn process_traces(c: &mut Criterion) {
     let mut g = group(c);
     for (name, config) in variants {
         let provider = common::provider(config.clone());
-        let processor = processor(&config);
+        let processor = build_trace_processor(&config);
         let (info, stats) = process(&config, traces.clone(), body_len);
         assert!(info.is_some(), "{name}: every chunk was dropped");
         let TracerPayloadCollection::V07(payloads) = stats else {
@@ -297,20 +281,13 @@ fn parts(c: &mut Criterion) {
     // `trace.to_vec()` in libdd `collect_pb_trace_chunks` .
     g.bench_function("input_clone", |b| b.iter_with_large_drop(|| traces.clone()));
 
-    // `ChunkProcessor::process` in src/traces/trace_processor.rs
+    // `ChunkProcessor::process` before obfuscation; the backend computes stats (the default).
     g.bench_function("tag_injection", |b| {
         b.iter_batched(
             || traces.clone(),
             |mut input| {
                 for span in input.iter_mut().flatten() {
-                    tags.iter().for_each(|(k, v)| {
-                        span.meta.insert(k.clone(), v.clone());
-                    });
-                    span.meta
-                        .insert("_dd.compute_stats".to_string(), "1".to_string());
-                    span.meta.insert("origin".to_string(), "lambda".to_string());
-                    span.meta
-                        .insert("_dd.origin".to_string(), "lambda".to_string());
+                    trace_processor::inject_span_tags(span, &config, &provider, true);
                 }
                 input
             },
@@ -368,7 +345,7 @@ fn parts(c: &mut Criterion) {
     });
 
     // The `obfuscate_pb_span` call in `ChunkProcessor::process`.
-    let obfuscation = processor(&config).obfuscation_config;
+    let obfuscation = build_trace_processor(&config).obfuscation_config;
     g.bench_function("obfuscate_span", |b| {
         b.iter_batched(
             || traces.clone(),

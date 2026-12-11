@@ -306,52 +306,7 @@ impl TraceChunkProcessor for ChunkProcessor {
         let stamp_compute_stats = self.stats_computed_by == StatsComputedBy::Backend;
 
         for span in &mut chunk.spans {
-            // Service name could be incorrectly set to 'aws.lambda'
-            // in datadog lambda libraries
-            if span.service == "aws.lambda"
-                && let Some(service) = self.tags_provider.get_tags_map().get("service")
-            {
-                span.service.clone_from(service);
-            }
-
-            // For inferred spans, set _dd.base_service to the resolved execution
-            // span service (same get_default_service_name used in processor.rs).
-            // This covers extension-only languages (Go, .NET, Java, Ruby).
-            if span.meta.contains_key("_inferred_span.tag_source")
-                && !span.meta.contains_key("_dd.base_service")
-            {
-                let base_service = get_default_service_name(
-                    &self
-                        .config
-                        .service
-                        .clone()
-                        .or_else(|| self.tags_provider.get_canonical_resource_name())
-                        .unwrap_or_else(|| "aws.lambda".to_string()),
-                    "aws.lambda",
-                    self.config.trace_aws_service_representation_enabled,
-                );
-                span.meta
-                    .insert("_dd.base_service".to_string(), base_service);
-            }
-
-            self.tags_provider.get_tags_map().iter().for_each(|(k, v)| {
-                span.meta.insert(k.clone(), v.clone());
-            });
-
-            // Stamp `_dd.compute_stats="1"` to tell the backend to compute trace stats ONLY
-            // when nobody else did: neither the extension (lambda_extension_compute_stats)
-            // nor the tracer (client_computed_stats). Otherwise leave the key absent, which the
-            // backend treats as "do not compute" (matching the Go agent's
-            // pkg/serverless/tags/tags.go semantics, which only ever set "1" and never "0").
-            if stamp_compute_stats {
-                span.meta
-                    .insert(COMPUTE_STATS_KEY.to_string(), "1".to_string());
-            }
-
-            // TODO(astuyve) generalize this and delegate to an enum
-            span.meta.insert("origin".to_string(), "lambda".to_string());
-            span.meta
-                .insert("_dd.origin".to_string(), "lambda".to_string());
+            inject_span_tags(span, &self.config, &self.tags_provider, stamp_compute_stats);
             obfuscate_pb_span(span, &self.obfuscation_config);
         }
 
@@ -359,6 +314,61 @@ impl TraceChunkProcessor for ChunkProcessor {
             attach_span_pointers_to_meta(&mut span.meta, &self.span_pointers);
         }
     }
+}
+
+/// Per-span tagging in `ChunkProcessor::process`, before obfuscation.
+#[doc(hidden)]
+pub fn inject_span_tags(
+    span: &mut Span,
+    config: &config::Config,
+    tags_provider: &provider::Provider,
+    stamp_compute_stats: bool,
+) {
+    // Service name could be incorrectly set to 'aws.lambda'
+    // in datadog lambda libraries
+    if span.service == "aws.lambda"
+        && let Some(service) = tags_provider.get_tags_map().get("service")
+    {
+        span.service.clone_from(service);
+    }
+
+    // For inferred spans, set _dd.base_service to the resolved execution
+    // span service (same get_default_service_name used in processor.rs).
+    // This covers extension-only languages (Go, .NET, Java, Ruby).
+    if span.meta.contains_key("_inferred_span.tag_source")
+        && !span.meta.contains_key("_dd.base_service")
+    {
+        let base_service = get_default_service_name(
+            &config
+                .service
+                .clone()
+                .or_else(|| tags_provider.get_canonical_resource_name())
+                .unwrap_or_else(|| "aws.lambda".to_string()),
+            "aws.lambda",
+            config.trace_aws_service_representation_enabled,
+        );
+        span.meta
+            .insert("_dd.base_service".to_string(), base_service);
+    }
+
+    tags_provider.get_tags_map().iter().for_each(|(k, v)| {
+        span.meta.insert(k.clone(), v.clone());
+    });
+
+    // Stamp `_dd.compute_stats="1"` to tell the backend to compute trace stats ONLY
+    // when nobody else did: neither the extension (lambda_extension_compute_stats)
+    // nor the tracer (client_computed_stats). Otherwise leave the key absent, which the
+    // backend treats as "do not compute" (matching the Go agent's
+    // pkg/serverless/tags/tags.go semantics, which only ever set "1" and never "0").
+    if stamp_compute_stats {
+        span.meta
+            .insert(COMPUTE_STATS_KEY.to_string(), "1".to_string());
+    }
+
+    // TODO(astuyve) generalize this and delegate to an enum
+    span.meta.insert("origin".to_string(), "lambda".to_string());
+    span.meta
+        .insert("_dd.origin".to_string(), "lambda".to_string());
 }
 
 fn filter_span_by_tags(span: &Span, config: &config::Config) -> bool {
