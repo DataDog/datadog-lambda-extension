@@ -113,7 +113,7 @@ pub fn build_trace_agent(
 ) -> (trace_agent::TraceAgent, TraceAgentPipeline) {
     // Build one shared hyper-based HTTP client for trace and stats flushing.
     // This client type is required by libdd_trace_utils for SendData::send().
-    let trace_http_client = trace_http_client::create_client(
+    let trace_http_client = trace_http_client::create_client_or_fallback(
         config.proxy_https.as_ref(),
         config.tls_cert_file.as_ref(),
         config.skip_ssl_validation,
@@ -132,8 +132,14 @@ pub fn build_trace_agent(
         stats_aggregator.clone(),
         Arc::clone(config),
         trace_http_client.clone(),
-        stats_url_override
-            .unwrap_or_else(|| libdd_trace_utils::config_utils::trace_stats_url(&config.site)),
+        stats_url_override.unwrap_or_else(|| {
+            // `get_config` leaves an invalid site empty: send no stats.
+            if config.site.is_empty() {
+                String::new()
+            } else {
+                libdd_trace_utils::config_utils::trace_stats_url(&config.site)
+            }
+        }),
     ));
 
     let stats_processor = Arc::new(stats_processor::ServerlessStatsProcessor {});

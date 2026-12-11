@@ -382,8 +382,8 @@ async fn extension_loop_active(
     let proxy_aggregator = Arc::new(TokioMutex::new(proxy_aggregator::Aggregator::default()));
 
     // Extension-side Data Streams Monitoring (consume checkpoints), gated by
-    // DD_DATA_STREAMS_ENABLED.
-    let dsm_processor = if config.ext.dsm_consume_enabled {
+    // DD_DATA_STREAMS_ENABLED. An empty `apm_dd_url` is invalid (see `get_config`).
+    let dsm_processor = if config.ext.dsm_consume_enabled && !config.apm_dd_url.is_empty() {
         let canonical_resource_name = tags_provider.get_canonical_resource_name();
         let dsm_service = resolve_dsm_service(
             config.service.as_deref(),
@@ -1293,46 +1293,28 @@ fn start_metrics_flushers(
 ) -> Vec<MetricsFlusher> {
     let mut flushers = Vec::new();
 
-    let metrics_intake_url = if !config.dd_url.is_empty() {
-        let dd_dd_url = DdDdUrl::new(config.dd_url.clone()).expect("can't parse DD_DD_URL");
-
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(dd_dd_url));
-        MetricsIntakeUrlPrefix::new(None, prefix_override)
-    } else if !config.url.is_empty() {
-        let dd_url = DdUrl::new(config.url.clone()).expect("can't parse DD_URL");
-
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(Some(dd_url), None);
-        MetricsIntakeUrlPrefix::new(None, prefix_override)
-    } else {
-        // use site
-        let metrics_site = MetricsSite::new(config.site.clone()).expect("can't parse site");
-        MetricsIntakeUrlPrefix::new(Some(metrics_site), None)
-    };
-
-    let flusher_config = MetricsFlusherConfig {
-        api_key_factory,
-        aggregator_handle: metrics_aggr_handle.clone(),
-        metrics_intake_url_prefix: metrics_intake_url.expect("can't parse site or override"),
-        client: client.clone(),
-        retry_strategy: DsdRetryStrategy::Immediate(3),
-        compression_level: config.metrics_config_compression_level,
-    };
-    flushers.push(MetricsFlusher::new(flusher_config));
+    if let Some(metrics_intake_url_prefix) = metrics_intake_url_prefix(config) {
+        flushers.push(MetricsFlusher::new(MetricsFlusherConfig {
+            api_key_factory,
+            aggregator_handle: metrics_aggr_handle.clone(),
+            metrics_intake_url_prefix,
+            client: client.clone(),
+            retry_strategy: DsdRetryStrategy::Immediate(3),
+            compression_level: config.metrics_config_compression_level,
+        }));
+    }
 
     for (endpoint_url, api_keys) in &config.additional_endpoints {
-        let dd_url = match DdUrl::new(endpoint_url.clone()) {
-            Ok(url) => url,
+        let prefix_override = match DdUrl::new(endpoint_url.clone()) {
+            Ok(url) => MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None),
             Err(err) => {
-                error!(
-                    "Invalid additional endpoint: {err}. Falling back to 'https://app.datadoghq.com'"
-                );
-                DdUrl::new("https://app.datadoghq.com".to_string())
-                    .expect("additional endpoint fallback URL is invalid")
+                error!("Skipping invalid metrics additional endpoint: {err}");
+                continue;
             }
         };
-        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(Some(dd_url), None);
-        let metrics_intake_url = MetricsIntakeUrlPrefix::new(None, prefix_override)
-            .expect("can't parse additional endpoint URL");
+        let Ok(metrics_intake_url) = MetricsIntakeUrlPrefix::new(None, prefix_override) else {
+            continue;
+        };
 
         // Create a flusher for each endpoint URL and API key pair
         for api_key in api_keys {
@@ -1349,6 +1331,31 @@ fn start_metrics_flushers(
         }
     }
     flushers
+}
+
+/// Uses `DD_DD_URL`, else `DD_URL`, else the site. An invalid value returns `None`, so
+/// metrics are not sent, like datadog-agent. It never falls back to another URL.
+fn metrics_intake_url_prefix(config: &Config) -> Option<MetricsIntakeUrlPrefix> {
+    let prefix_override = if !config.dd_url.is_empty() {
+        let url = DdDdUrl::new(config.dd_url.clone())
+            .inspect_err(|e| {
+                error!("Misconfiguration: invalid DD_DD_URL: {e}, metrics will not be sent");
+            })
+            .ok()?;
+        MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(url))
+    } else if !config.url.is_empty() {
+        let url = DdUrl::new(config.url.clone())
+            .inspect_err(|e| {
+                error!("Misconfiguration: invalid DD_URL: {e}, metrics will not be sent");
+            })
+            .ok()?;
+        MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None)
+    } else {
+        None
+    };
+    // `get_config` logged an invalid site already and left it empty.
+    let site = MetricsSite::new(config.site.clone()).ok();
+    MetricsIntakeUrlPrefix::new(site, prefix_override).ok()
 }
 
 async fn setup_telemetry_client(
@@ -1488,5 +1495,90 @@ mod dsm_config_tests {
     #[test]
     fn falls_back_to_aws_lambda_when_unset() {
         assert_eq!(resolve_dsm_service(None, None), "aws.lambda");
+    }
+}
+
+#[cfg(test)]
+mod metrics_intake_url_tests {
+    use crate::{Config, metrics_intake_url_prefix, start_metrics_flushers};
+    use dogstatsd::{aggregator::AggregatorService, api_key::ApiKeyFactory, metric::EMPTY_TAGS};
+    use std::{collections::HashMap, sync::Arc};
+
+    fn prefix(config: &Config) -> Option<String> {
+        metrics_intake_url_prefix(config).map(|p| p.to_string())
+    }
+
+    #[test]
+    fn invalid_dd_dd_url_turns_off_metrics() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            dd_url: "https://bad host".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config), None);
+    }
+
+    #[test]
+    fn invalid_dd_url_turns_off_metrics() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            url: "not a url".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config), None);
+    }
+
+    #[test]
+    fn invalid_site_turns_off_metrics() {
+        // `get_config` leaves an invalid site empty.
+        let config = Config::default();
+        assert_eq!(prefix(&config), None);
+    }
+
+    #[test]
+    fn site_is_used_without_override() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(prefix(&config).as_deref(), Some("https://api.datadoghq.eu"));
+    }
+
+    #[tokio::test]
+    async fn invalid_metrics_additional_endpoint_is_skipped() {
+        let config = Arc::new(Config {
+            site: "datadoghq.com".to_string(),
+            additional_endpoints: HashMap::from([
+                ("not a url".to_string(), vec!["key-1".to_string()]),
+                (
+                    "https://app.datadoghq.eu".to_string(),
+                    vec!["key-2".to_string(), "key-3".to_string()],
+                ),
+            ]),
+            ..Default::default()
+        });
+        let (_, aggregator_handle) =
+            AggregatorService::new(EMPTY_TAGS, 1024).expect("aggregator service");
+        let flushers = start_metrics_flushers(
+            Arc::new(ApiKeyFactory::new("key")),
+            &aggregator_handle,
+            &config,
+            &reqwest::Client::new(),
+        );
+        // The main flusher and one per key of the valid endpoint.
+        assert_eq!(flushers.len(), 3);
+    }
+
+    #[test]
+    fn valid_dd_dd_url_wins_over_site() {
+        let config = Config {
+            site: "datadoghq.eu".to_string(),
+            dd_url: "https://custom.example.com".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            prefix(&config).as_deref(),
+            Some("https://custom.example.com")
+        );
     }
 }

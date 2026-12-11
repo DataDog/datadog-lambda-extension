@@ -236,17 +236,20 @@ impl Listener {
             );
         }
 
-        // Handle 128 bit trace ids
+        // Handle 128 bit trace ids. The value can come from the invocation payload (for
+        // example Step Functions `x-datadog-tags`), so only forward up to 16 hex chars.
+        // Step Functions formats it without zero padding, so it can be shorter.
         if let Some(trace_id_higher_order_bits) = span_context
             .tags
             .get(DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY)
-        {
-            headers.insert(
-                DATADOG_TAGS_KEY,
+            .filter(|tid| {
+                (1..=16).contains(&tid.len()) && tid.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            && let Ok(value) =
                 format!("{DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY}={trace_id_higher_order_bits}")
                     .parse()
-                    .expect("Failed to parse tags"),
-            );
+        {
+            headers.insert(DATADOG_TAGS_KEY, value);
         }
     }
 
@@ -279,6 +282,39 @@ mod tests {
     use axum::{body::Body, http::Request, routing::post};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    fn span_context_with_tid(tid: &str) -> SpanContext {
+        SpanContext {
+            trace_id: 1,
+            tags: HashMap::from([(
+                DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY.to_string(),
+                tid.to_string(),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_inject_span_context_skips_invalid_tid() {
+        for tid in ["", "6801584a\n0000000", "zz", "6801584a000000001"] {
+            let mut headers = HeaderMap::new();
+            Listener::inject_span_context_to_headers(&mut headers, &span_context_with_tid(tid));
+            assert!(headers.get(DATADOG_TAGS_KEY).is_none(), "tid {tid:?}");
+            assert!(headers.get(DATADOG_TRACE_ID_KEY).is_some());
+        }
+    }
+
+    #[test]
+    fn test_inject_span_context_keeps_valid_tid() {
+        for tid in ["6801584a00000000", "7a1b2c3d4e5f607"] {
+            let mut headers = HeaderMap::new();
+            Listener::inject_span_context_to_headers(&mut headers, &span_context_with_tid(tid));
+            assert_eq!(
+                headers.get(DATADOG_TAGS_KEY).expect("tags header"),
+                &format!("{DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY}={tid}")
+            );
+        }
+    }
 
     /// Builds a minimal router that applies only the body limit layer.
     /// The handler reads the full body (via the `Bytes` extractor), which

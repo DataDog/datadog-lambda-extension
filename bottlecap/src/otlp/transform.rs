@@ -187,12 +187,13 @@ pub fn get_otel_attribute_value_as_string_from_resource_or_span(
     get_otel_attribute_value_as_string(&otel_span.attributes, key, normalize)
 }
 
+/// Returns `None` for a trace id shorter than 16 bytes.
 #[must_use]
-pub fn otel_trace_id_to_dd_id(trace_id: &[u8]) -> (u64, u64) {
-    let lower_order_bits = u64::from_be_bytes(trace_id[8..16].try_into().unwrap_or_default());
-    let higher_order_bits = u64::from_be_bytes(trace_id[0..8].try_into().unwrap_or_default());
+pub fn otel_trace_id_to_dd_id(trace_id: &[u8]) -> Option<(u64, u64)> {
+    let higher_order_bits = u64::from_be_bytes(trace_id.get(0..8)?.try_into().ok()?);
+    let lower_order_bits = u64::from_be_bytes(trace_id.get(8..16)?.try_into().ok()?);
 
-    (lower_order_bits, higher_order_bits)
+    Some((lower_order_bits, higher_order_bits))
 }
 
 #[must_use]
@@ -853,9 +854,9 @@ pub fn otel_span_to_dd_span(
     otel_res: &OtelResource,
     lib: &OtelInstrumentationScope,
     config: Arc<Config>,
-) -> DatadogSpan {
+) -> Option<DatadogSpan> {
     let (trace_id_lower_order_bits, trace_id_higher_order_bits) =
-        otel_trace_id_to_dd_id(&otel_span.trace_id);
+        otel_trace_id_to_dd_id(&otel_span.trace_id)?;
     let meta = HashMap::from([(
         DATADOG_HIGHER_ORDER_TRACE_ID_BITS_KEY.to_string(),
         trace_id_higher_order_bits.to_string(),
@@ -1125,7 +1126,7 @@ pub fn otel_span_to_dd_span(
         set_span_error_from_otel_span(&mut dd_span, otel_span);
     }
 
-    dd_span
+    Some(dd_span)
 }
 
 pub fn otel_resource_spans_to_dd_spans(
@@ -1139,6 +1140,7 @@ pub fn otel_resource_spans_to_dd_spans(
     };
 
     let mut traces_by_id: HashMap<u64, Vec<DatadogSpan>> = HashMap::new();
+    let mut malformed_spans = 0usize;
 
     for scope_spans in &resource_spans.scope_spans {
         let otel_spans: &Vec<OtelSpan> = &scope_spans.spans;
@@ -1148,15 +1150,19 @@ pub fn otel_resource_spans_to_dd_spans(
         };
 
         for otel_span in otel_spans {
-            let (trace_id_lower, _) = otel_trace_id_to_dd_id(&otel_span.trace_id);
-            let dd_span = otel_span_to_dd_span(otel_span, otel_res, lib, config.clone());
-            traces_by_id.entry(trace_id_lower).or_default();
-
+            let Some(dd_span) = otel_span_to_dd_span(otel_span, otel_res, lib, config.clone())
+            else {
+                malformed_spans += 1;
+                continue;
+            };
             traces_by_id
-                .get_mut(&trace_id_lower)
-                .expect("infallible")
+                .entry(dd_span.trace_id)
+                .or_default()
                 .push(dd_span);
         }
+    }
+    if malformed_spans > 0 {
+        debug!("OTLP | Dropped {malformed_spans} spans with a malformed trace id");
     }
 
     // TODO(duncanista): commented out code is not used since it should be set as the tracer header tags
@@ -1214,6 +1220,39 @@ mod tests {
     use super::*;
     use opentelemetry_proto::tonic::common::v1::any_value::Value;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue, KeyValueList};
+
+    #[test]
+    fn test_otel_trace_id_to_dd_id_short_id_is_none() {
+        assert_eq!(otel_trace_id_to_dd_id(&[]), None);
+        assert_eq!(otel_trace_id_to_dd_id(&[1; 8]), None);
+        assert_eq!(otel_trace_id_to_dd_id(&[1; 15]), None);
+        let mut id = [0u8; 16];
+        id[7] = 2;
+        id[15] = 1;
+        assert_eq!(otel_trace_id_to_dd_id(&id), Some((1, 2)));
+    }
+
+    #[test]
+    fn test_resource_spans_drop_span_with_short_trace_id() {
+        let span = |trace_id: Vec<u8>| OtelSpan {
+            trace_id,
+            span_id: vec![1; 8],
+            ..Default::default()
+        };
+        let resource_spans = ResourceSpans {
+            resource: Some(OtelResource::default()),
+            scope_spans: vec![opentelemetry_proto::tonic::trace::v1::ScopeSpans {
+                scope: Some(OtelInstrumentationScope::default()),
+                spans: vec![span(vec![1; 8]), span(vec![2; 16])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let traces = otel_resource_spans_to_dd_spans(&resource_spans, Arc::new(Config::default()));
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].len(), 1);
+        assert_eq!(traces[0][0].trace_id, 0x0202_0202_0202_0202);
+    }
 
     #[test]
     fn test_otel_value_to_string_string_value() {
