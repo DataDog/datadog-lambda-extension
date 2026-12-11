@@ -127,9 +127,39 @@ faster than production. The ratios between benches, and between main and a fix, 
 A lambda-sim environment (not in this repository) can reuse this image and the fixture
 corpus to measure the whole extension under a CPU quota.
 
+## CI
+
+The GitLab job `benchmarks` (`.gitlab/benchmarks.yml`) runs on the Benchmarking Platform
+bare-metal runner (`runner:apm-k8s-tweaked-metal`), after libdatadog's design. It runs on
+pushed branches that change `bottlecap/` or the job files, never on `main`, tags or release
+pipelines. It reports and never gates.
+
+- `.gitlab/benchmarks/run-ab.sh` checks out the baseline (the merge-base with `main`) in a
+  worktree, then builds and runs the baseline and the candidate (the pushed commit) one after
+  the other on the same machine, with the production profile. Both sides share one target
+  directory and save criterion baselines `baseline` and `candidate`.
+- Criterion settings are fixed: `--warm-up-time 1 --measurement-time 5 --sample-size=200`.
+  The list is one id prefix per hot path: `logs/processor_process`, `logs/oom_check`,
+  `traces/process_traces/default`, `traces/decode_v04`, `invocation/trigger/from_value/sqs_event`,
+  `enhanced_metrics/set_max`, `config/get_config/typical`.
+- The job artifact `bench-report/` has `comparison.txt` (`critcmp baseline candidate`, also in
+  the job log), the two critcmp exports, `run.txt` (commits, settings, load) and `lscpu.txt`.
+  A bench that is not on the baseline shows on the candidate side only.
+- `rs_ci.yml` runs `cargo clippy --all-targets`, so every PR type-checks the benches.
+
+Run the same A/B locally, with any criterion args (see the script header):
+
+```sh
+.gitlab/benchmarks/run-ab.sh                        # merge-base with origin/main vs HEAD
+BENCH_FAST=1 .gitlab/benchmarks/run-ab.sh --quick   # check the script only, not for numbers
+```
+
+Not done yet: upload to S3 and the Benchmarking Platform API, `benchmark_analyzer`, a PR
+comment, and a trend on `main`.
+
 ## Review findings to benches
 
-The investigation numbers are in the Confluence page [Bottlecap review: combined findings](https://datadoghq.atlassian.net/wiki/spaces/~93500838/pages/7384761389); the bench CI workflow (`.github/workflows/bench.yml`) has the current numbers.
+The investigation numbers are in the Confluence page [Bottlecap review: combined findings](https://datadoghq.atlassian.net/wiki/spaces/~93500838/pages/7384761389); the `benchmarks` GitLab job has the current numbers.
 
 | Review item | Finding | Bench id |
 |---|---|---|
