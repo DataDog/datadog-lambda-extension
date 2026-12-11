@@ -1,5 +1,6 @@
 use std::env;
 use tokio::time::Instant;
+use tracing::warn;
 
 use crate::tags::lambda::tags::SNAP_START_VALUE;
 
@@ -10,12 +11,14 @@ const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 const AWS_CONTAINER_CREDENTIALS_FULL_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
 const AWS_CONTAINER_AUTHORIZATION_TOKEN: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
 const AWS_LAMBDA_FUNCTION_NAME: &str = "AWS_LAMBDA_FUNCTION_NAME";
+pub const AWS_LAMBDA_FUNCTION_MEMORY_SIZE: &str = "AWS_LAMBDA_FUNCTION_MEMORY_SIZE";
 const AWS_LAMBDA_RUNTIME_API: &str = "AWS_LAMBDA_RUNTIME_API";
 const AWS_LWA_LAMBDA_RUNTIME_API_PROXY: &str = "AWS_LWA_LAMBDA_RUNTIME_API_PROXY";
 const AWS_LAMBDA_EXEC_WRAPPER: &str = "AWS_LAMBDA_EXEC_WRAPPER";
 const AWS_LAMBDA_INITIALIZATION_TYPE: &str = "AWS_LAMBDA_INITIALIZATION_TYPE";
 
 pub const LAMBDA_MANAGED_INSTANCES_INIT_TYPE: &str = "lambda-managed-instances";
+const MIN_RECOMMENDED_MEMORY_MB: u32 = 256;
 
 #[allow(clippy::module_name_repetitions)]
 #[derive(Debug, Clone)]
@@ -93,4 +96,100 @@ pub fn get_aws_partition_by_region(region: &str) -> String {
 pub fn build_lambda_function_arn(account_id: &str, region: &str, function_name: &str) -> String {
     let aws_partition = get_aws_partition_by_region(region);
     format!("arn:{aws_partition}:lambda:{region}:{account_id}:function:{function_name}")
+}
+
+/// Logs a warning if `AWS_LAMBDA_FUNCTION_MEMORY_SIZE` is configured below 256 MB.
+pub fn check_lambda_memory_size() {
+    if let Ok(raw) = env::var(AWS_LAMBDA_FUNCTION_MEMORY_SIZE)
+        && let Ok(memory_mb) = raw.parse::<u32>()
+        && memory_mb < MIN_RECOMMENDED_MEMORY_MB
+    {
+        warn!(
+            "Configured Lambda function memory ({memory_mb} MB) is below the recommended minimum of {MIN_RECOMMENDED_MEMORY_MB} MB for the Datadog Lambda Extension, which may cause out-of-memory errors or timeouts. Increase the function's memory size to at least {MIN_RECOMMENDED_MEMORY_MB} MB."
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logger::test_utils::capture_log;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn test_check_lambda_memory_size_logs_warning_below_256_mb() {
+        for memory_mb in ["128", "255"] {
+            figment::Jail::expect_with(|jail| {
+                jail.clear_env();
+                jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, memory_mb);
+
+                let output = capture_log(check_lambda_memory_size);
+                let parsed: serde_json::Value =
+                    serde_json::from_str(output.trim()).expect("valid JSON log line");
+                assert_eq!(parsed["status"], "WARN");
+                let message = parsed["message"].as_str().expect("string message");
+                assert!(
+                    message.contains(&format!("{memory_mb} MB")),
+                    "expected configured memory in message: {message}"
+                );
+                assert!(
+                    message.contains("256 MB"),
+                    "expected recommended minimum in message: {message}"
+                );
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_check_lambda_memory_size_silent_at_or_above_256_mb() {
+        for memory_mb in ["256", "512"] {
+            figment::Jail::expect_with(|jail| {
+                jail.clear_env();
+                jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, memory_mb);
+
+                let output = capture_log(check_lambda_memory_size);
+                assert!(
+                    output.is_empty(),
+                    "expected no log for {memory_mb} MB, got: {output}"
+                );
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_check_lambda_memory_size_silent_when_unset() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+
+            let output = capture_log(check_lambda_memory_size);
+            assert!(
+                output.is_empty(),
+                "expected no log when unset, got: {output}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn test_check_lambda_memory_size_silent_when_invalid() {
+        for invalid in ["", "invalid", "-128", "128.5"] {
+            figment::Jail::expect_with(|jail| {
+                jail.clear_env();
+                jail.set_env(AWS_LAMBDA_FUNCTION_MEMORY_SIZE, invalid);
+
+                let output = capture_log(check_lambda_memory_size);
+                assert!(
+                    output.is_empty(),
+                    "expected no log for invalid value {invalid:?}, got: {output}"
+                );
+                Ok(())
+            });
+        }
+    }
 }

@@ -23,7 +23,7 @@ use bottlecap::{
     },
     config::{
         self, Config,
-        aws::{AwsConfig, build_lambda_function_arn},
+        aws::{AwsConfig, build_lambda_function_arn, check_lambda_memory_size},
         flush_strategy::{FlushStrategy, PeriodicStrategy},
         log_level::LogLevel,
     },
@@ -121,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
     cold_start_durations.load_aws_config_ms = elapsed_ms(step_start_time);
     let version_without_next = EXTENSION_VERSION.split('-').next().unwrap_or("NA");
     debug!("Starting Datadog Extension v{version_without_next}");
+    check_lambda_memory_size();
 
     // Debug: Wait for debugger to attach if DD_DEBUG_WAIT_FOR_ATTACH is set
     if let Ok(wait_secs) = env::var("DD_DEBUG_WAIT_FOR_ATTACH")
