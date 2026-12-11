@@ -834,7 +834,7 @@ dependencies = [
 [[package]]
 name = "datadog-agent-config"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 dependencies = [
  "datadog-opentelemetry",
  "dogstatsd",
@@ -852,12 +852,12 @@ dependencies = [
 [[package]]
 name = "datadog-agent-trace-sampler"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 
 [[package]]
 name = "datadog-fips"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-rs",
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "datadog-mock-intake"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 dependencies = [
  "bytes",
  "flate2",
@@ -952,7 +952,7 @@ dependencies = [
 [[package]]
 name = "datadog-serverless-logging"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 dependencies = [
  "tracing-subscriber",
 ]
@@ -1047,7 +1047,7 @@ dependencies = [
 [[package]]
 name = "dogstatsd"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=fe7bc8705de51ce990af6ee3a49360b0023806dc#fe7bc8705de51ce990af6ee3a49360b0023806dc"
+source = "git+https://github.com/DataDog/serverless-components?rev=c84a7bd7f3640d9605b6b9b3880a09076b69c5ff#c84a7bd7f3640d9605b6b9b3880a09076b69c5ff"
 dependencies = [
  "datadog-protos",
  "ddsketch",
@@ -1760,7 +1760,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tokio",
  "tower-service",
  "tracing",
@@ -3129,7 +3129,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "343d3bd7056eda839b03204e68deff7d1b13aba7af2b2fd16890697274262ee7"
 dependencies = [
  "heck",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -3148,7 +3148,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -3228,7 +3228,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -3266,7 +3266,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tracing",
  "windows-sys 0.59.0",
 ]
