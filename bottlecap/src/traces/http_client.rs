@@ -212,20 +212,21 @@ impl SleepCapability for HttpClient {
     }
 }
 
-/// Initialize the crypto provider needed for setting custom root certificates.
+/// Installs the process-default rustls `CryptoProvider` for this build: aws-lc-rs
+/// under `fips`, ring otherwise. Idempotent. Called before building TLS configs with
+/// custom roots or `NoVerifier`, and by unit tests that build rustls configs.
 pub(crate) fn ensure_crypto_provider_initialized() {
     static INIT_CRYPTO_PROVIDER: LazyLock<()> = LazyLock::new(|| {
         // FIPS builds use the FIPS-validated aws-lc-rs provider, non-FIPS
         // builds use ring (the libdatadog default). Pick based on the bottlecap
         // `fips` feature so we never pull both crypto backends into the binary.
-        #[cfg(all(unix, feature = "fips"))]
+        #[cfg(feature = "fips")]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         // ring is deprecated in rustls 0.23.48 (no post-quantum), but is the intended non-FIPS provider.
-        #[cfg(all(unix, not(feature = "fips")))]
+        #[cfg(not(feature = "fips"))]
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
 
-        #[cfg(unix)]
         if let Err(_already_installed) = provider.install_default() {
             debug!(
                 "HTTP_CLIENT | Default CryptoProvider already installed, using existing provider"
