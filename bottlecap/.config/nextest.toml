@@ -11,11 +11,18 @@
 [test-groups]
 fixed-ports = { max-threads = 1 }
 
+# The memory test runs 3,500 invocations (about 90 s on CI). It needs a longer
+# period than the other contract tests. For each setting, the first matching
+# override wins, so it still gets the `fixed-ports` group below.
+[[profile.default.overrides]]
+filter = 'binary(/(^|_)lifecycle_contract_test$/) & test(=universal_instrumentation_memory_stays_bounded)'
+slow-timeout = { period = "120s", terminate-after = 3 }
+
 # A regex so the config stays valid when one of these binaries is absent
 # (nextest rejects an exact `binary(name)` that matches nothing).
 [[profile.default.overrides]]
 filter = 'binary(/(^|_)(lifecycle_contract|fault_injection|config_robustness|port_conflict|proxy_tls|otlp_metrics_forwarding)_test$/)'
 test-group = "fixed-ports"
 # A debug build of the extension, a blocking flush and a shutdown deadline add
-# up; the longest test (a storm with a memory window) stays under this.
+# up; every test except the memory test above stays under this.
 slow-timeout = { period = "60s", terminate-after = 3 }
