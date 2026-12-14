@@ -434,8 +434,9 @@ async fn extension_loop_active(
     // and its `subscribe` HTTP round-trip is independent of constructing the trace agent,
     // AppSec, API-runtime proxy, and lifecycle listener below. We therefore issue the
     // subscribe and run that remaining (synchronous) service construction concurrently
-    // via `tokio::join!`: the subscribe future is polled first so its network round-trip
-    // is in flight while construction proceeds, instead of being serialized behind it.
+    // by spawning the subscribe on its own task, so its network round-trip is in flight
+    // while construction proceeds, instead of being serialized behind it. The task times
+    // itself, so `start_telemetry_listener_ms` does not include the construction.
     //
     // Correctness: `setup_telemetry_client` binds the telemetry listener socket
     // (synchronously, before `subscribe` returns — see `TelemetryListener::start`) prior
@@ -443,14 +444,26 @@ async fn extension_loop_active(
     // API begins delivering events. No early `platform.initStart`/`initReport` or logs are
     // dropped. The construction branch only spawns background tasks and returns handles;
     // it performs no I/O that the subscribe depends on, so the two are order-independent.
-    let telemetry_setup = setup_telemetry_client(
-        client,
-        &r.extension_id,
-        &aws_config.runtime_api,
-        logs_agent_channel,
-        config.ext.serverless_logs_enabled,
-        aws_config.is_managed_instance_mode(),
-    );
+    let telemetry_setup = {
+        let client = client.clone();
+        let extension_id = r.extension_id.clone();
+        let runtime_api = aws_config.runtime_api.clone();
+        let logs_enabled = config.ext.serverless_logs_enabled;
+        let managed_instance_mode = aws_config.is_managed_instance_mode();
+        tokio::spawn(async move {
+            let step_start_time = Instant::now();
+            let result = setup_telemetry_client(
+                &client,
+                &extension_id,
+                &runtime_api,
+                logs_agent_channel,
+                logs_enabled,
+                managed_instance_mode,
+            )
+            .await;
+            (result, elapsed_ms(step_start_time))
+        })
+    };
 
     let build_services = async {
         // Lifecycle Invocation Processor
@@ -525,9 +538,8 @@ async fn extension_loop_active(
         )
     };
 
-    let step_start_time = Instant::now();
     let (
-        telemetry_listener_cancel_token,
+        telemetry_setup_result,
         (
             invocation_processor_handle,
             appsec_processor,
@@ -545,8 +557,10 @@ async fn extension_loop_active(
             lifecycle_listener_shutdown_token,
         ),
     ) = tokio::join!(telemetry_setup, build_services);
+    let (telemetry_listener_cancel_token, start_telemetry_listener_ms) = telemetry_setup_result
+        .map_err(|e| anyhow::anyhow!("Failed to join telemetry setup task: {e:?}"))?;
     let telemetry_listener_cancel_token = telemetry_listener_cancel_token?;
-    cold_start_durations.start_telemetry_listener_ms = elapsed_ms(step_start_time);
+    cold_start_durations.start_telemetry_listener_ms = start_telemetry_listener_ms;
 
     let otlp_cancel_token = start_otlp_agent(
         config,
