@@ -92,11 +92,12 @@ async fn invoke_then_shutdown_exits_cleanly() {
     );
 }
 
-/// Lambda starts the runtime, and the tracer's first `/info` call, once every
-/// extension has registered, not at the extension's first `/next`. The fake
-/// probes the trace agent port while it handles register, so the trace agent
-/// must already be listening by then.
-async fn assert_trace_agent_listens_before_register(managed_instance: bool) {
+/// Lambda starts the runtime, and with it the tracers' first calls, once every
+/// extension has registered, not at the extension's first `/next`: `/info` on
+/// the trace agent, and `/lambda/hello` on the lifecycle API from
+/// datadog-lambda-go. The fake probes both ports while it handles register, so
+/// both must already be listening by then.
+async fn assert_listeners_bound_before_register(managed_instance: bool) {
     let s = Scenario::start(FaultMode::Ok).await;
     let builder = s.bottlecap();
     let mut bc = if managed_instance {
@@ -110,12 +111,17 @@ async fn assert_trace_agent_listens_before_register(managed_instance: bool) {
         "no /next poll. {}",
         bc.log_tail(40)
     );
-    assert_eq!(
-        s.api.trace_agent_listening_at_register(),
-        Some(true),
-        "the trace agent was not listening on 8126 when the extension registered. {}",
-        bc.log_tail(40)
-    );
+    for (port, name) in [
+        (TRACE_AGENT_PORT, "trace agent"),
+        (LIFECYCLE_PORT, "lifecycle API"),
+    ] {
+        assert_eq!(
+            s.api.listening_at_register(port),
+            Some(true),
+            "the {name} was not listening on {port} when the extension registered. {}",
+            bc.log_tail(40)
+        );
+    }
     // Only the startup order matters here. The process is killed rather than
     // shut down because the On-Demand loop does not yet act on a SHUTDOWN that
     // answers the first `/next`.
@@ -125,14 +131,14 @@ async fn assert_trace_agent_listens_before_register(managed_instance: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
-async fn trace_agent_listens_before_register() {
-    assert_trace_agent_listens_before_register(false).await;
+async fn listeners_bound_before_register() {
+    assert_listeners_bound_before_register(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
-async fn trace_agent_listens_before_register_managed_instance() {
-    assert_trace_agent_listens_before_register(true).await;
+async fn listeners_bound_before_register_managed_instance() {
+    assert_listeners_bound_before_register(true).await;
 }
 
 /// POSTs `body` to `/lambda/<path>` on the lifecycle listener, as a tracer does for

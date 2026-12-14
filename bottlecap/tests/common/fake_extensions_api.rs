@@ -78,12 +78,20 @@ struct Shared {
     telemetry_url: Arc<Mutex<Option<reqwest::Url>>>,
     /// `types` of the last accepted subscribe body.
     telemetry_types: Arc<Mutex<Vec<String>>>,
-    /// Whether the trace agent port accepted a connection while the first
-    /// register request was handled, `None` until then.
-    trace_agent_listening_at_register: Arc<Mutex<Option<bool>>>,
+    /// For each port in [`PORTS_PROBED_AT_REGISTER`], whether it accepted a
+    /// connection while the first register request was handled, empty until then.
+    listening_at_register: Arc<Mutex<Vec<(u16, bool)>>>,
     /// Request ID and event served to the runtime's `/next`, `None` to answer `202`.
     runtime_next: Arc<Mutex<Option<(String, String)>>>,
 }
+
+/// Ports the tracers call as soon as the runtime starts, which Lambda does once
+/// every extension has registered: the trace agent (`/info`) and the lifecycle
+/// API (`/lambda/hello`).
+pub const PORTS_PROBED_AT_REGISTER: [u16; 2] = [
+    super::port_guard::TRACE_AGENT_PORT,
+    super::port_guard::LIFECYCLE_PORT,
+];
 
 pub struct FakeExtensionsApi {
     pub addr: SocketAddr,
@@ -130,7 +138,7 @@ impl FakeExtensionsApi {
             subscribe_status: Arc::new(AtomicU16::new(StatusCode::OK.as_u16())),
             telemetry_url: Arc::new(Mutex::new(None)),
             telemetry_types: Arc::new(Mutex::new(Vec::new())),
-            trace_agent_listening_at_register: Arc::new(Mutex::new(None)),
+            listening_at_register: Arc::new(Mutex::new(Vec::new())),
             runtime_next: Arc::new(Mutex::new(None)),
         };
         let router = Router::new()
@@ -257,14 +265,16 @@ impl FakeExtensionsApi {
         self.shared.requests.lock().expect("requests lock").clone()
     }
 
-    /// Whether the trace agent port accepted a connection while the first
-    /// register request was handled, `None` before any register.
-    pub fn trace_agent_listening_at_register(&self) -> Option<bool> {
-        *self
-            .shared
-            .trace_agent_listening_at_register
+    /// Whether `port`, one of [`PORTS_PROBED_AT_REGISTER`], accepted a
+    /// connection while the first register request was handled, `None` before
+    /// any register.
+    pub fn listening_at_register(&self, port: u16) -> Option<bool> {
+        self.shared
+            .listening_at_register
             .lock()
-            .expect("trace agent probe lock")
+            .expect("register probe lock")
+            .iter()
+            .find_map(|&(p, listening)| (p == port).then_some(listening))
     }
 
     // --- Telemetry API sender ----------------------------------------------
@@ -373,19 +383,26 @@ async fn register(
     body: Bytes,
 ) -> Result<impl IntoResponse, StatusCode> {
     record(&shared, "POST", "/2020-01-01/extension/register");
-    // Lambda starts the runtime, and with it the tracer's early `/info`
-    // probe, once every extension has registered. Probe the trace agent
-    // once, before answering, the way that tracer would.
+    // Lambda starts the runtime, and with it the tracers' early `/info` and
+    // `/lambda/hello` calls, once every extension has registered. Probe those
+    // ports once, before answering, the way the tracers would.
     {
         let mut at_register = shared
-            .trace_agent_listening_at_register
+            .listening_at_register
             .lock()
-            .expect("trace agent probe lock");
-        if at_register.is_none() {
-            let addr = SocketAddr::from(([127, 0, 0, 1], super::port_guard::TRACE_AGENT_PORT));
-            let listening =
-                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
-            *at_register = Some(listening);
+            .expect("register probe lock");
+        if at_register.is_empty() {
+            let probes = PORTS_PROBED_AT_REGISTER
+                .iter()
+                .map(|&port| {
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    let listening =
+                        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                            .is_ok();
+                    (port, listening)
+                })
+                .collect();
+            *at_register = probes;
         }
     }
     // Lambda answers `403` without a name. Any name but the file under

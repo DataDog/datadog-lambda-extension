@@ -12,7 +12,6 @@ use axum::{
 use serde_json::json;
 use std::collections::VecDeque;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{
@@ -55,8 +54,6 @@ use crate::traces::stats_concentrator_service::StatsConcentratorHandle;
 
 /// Default TCP port the trace agent listener binds to on 127.0.0.1.
 pub const TRACE_AGENT_PORT: usize = 8126;
-/// Listen backlog; the kernel caps it at `net.core.somaxconn`.
-const LISTEN_BACKLOG: u32 = 1024;
 
 // Agent endpoints
 const V4_TRACE_ENDPOINT_PATH: &str = "/v0.4/traces";
@@ -411,16 +408,10 @@ impl TraceAgent {
     /// The extension calls this before it registers: Lambda starts the runtime
     /// once every extension has registered, and tracers probe `/info` early in
     /// their init, so the socket must already accept connections by then.
-    ///
-    /// Sets `SO_REUSEADDR` like `tokio::net::TcpListener::bind`. Must run
-    /// inside the tokio runtime.
     pub fn bind_listener(port: Option<u16>) -> std::io::Result<tokio::net::TcpListener> {
         let port =
             port.unwrap_or(u16::try_from(TRACE_AGENT_PORT).expect("TRACE_AGENT_PORT is too large"));
-        let socket = tokio::net::TcpSocket::new_v4()?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
-        let listener = socket.listen(LISTEN_BACKLOG)?;
+        let listener = crate::http::bind_loopback(port)?;
         debug!(
             "TRACE AGENT | Listening on port {}",
             listener.local_addr()?.port()

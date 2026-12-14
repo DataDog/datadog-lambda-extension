@@ -143,10 +143,14 @@ async fn main() -> anyhow::Result<()> {
     cold_start_durations.create_extensions_api_client_ms = elapsed_ms(step_start_time);
 
     // Lambda starts the runtime once every extension has registered, and
-    // tracers probe `/info` early in their init. Bind the trace agent's port
-    // before registering, so that probe queues instead of being refused.
+    // tracers call `/info` and `/lambda/hello` early in their init. Bind the
+    // trace agent's and lifecycle API's ports before registering, so those
+    // calls queue instead of being refused.
     let trace_listener = bottlecap::traces::trace_agent::TraceAgent::bind_listener(None)
         .inspect_err(|e| error!("Error starting trace agent: {e:?}"))
+        .ok();
+    let lifecycle_socket = LifecycleListener::bind()
+        .inspect_err(|e| error!("Error starting lifecycle listener: {e:?}"))
         .ok();
 
     let cloned_client = client.clone();
@@ -202,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&api_key_factory),
         cold_start_durations,
         trace_listener,
+        lifecycle_socket,
     )
     .await
     {
@@ -345,6 +350,7 @@ async fn extension_loop_active(
     api_key_factory: Arc<ApiKeyFactory>,
     mut cold_start_durations: ColdStartDurations,
     trace_listener: Option<tokio::net::TcpListener>,
+    lifecycle_socket: Option<tokio::net::TcpListener>,
 ) -> anyhow::Result<()> {
     let (mut event_bus, event_bus_tx) = EventBus::run();
 
@@ -487,12 +493,14 @@ async fn extension_loop_active(
     let lifecycle_listener =
         LifecycleListener::new(invocation_processor_handle.clone(), Arc::clone(&propagator));
     let lifecycle_listener_shutdown_token = lifecycle_listener.get_shutdown_token();
-    // TODO(astuyve): deprioritize this task after the first request
-    tokio::spawn(async move {
-        if let Err(e) = lifecycle_listener.start().await {
-            error!("Error starting lifecycle listener: {e:?}");
-        }
-    });
+    if let Some(socket) = lifecycle_socket {
+        // TODO(astuyve): deprioritize this task after the first request
+        tokio::spawn(async move {
+            if let Err(e) = lifecycle_listener.start(socket).await {
+                error!("Error starting lifecycle listener: {e:?}");
+            }
+        });
+    }
 
     let step_start_time = Instant::now();
     let telemetry_listener_cancel_token = setup_telemetry_client(
