@@ -21,7 +21,7 @@ variables:
   CI_DOCKER_TARGET_VERSION: latest
 
 .dd-pkg-publish:
-  image: registry.ddbuild.io/agent-delivery/dd-pkg:v0.10.0@sha256:8be3aa0cf72ceebe98f1683af84b943fec34d3ca410530f6301f13b6b6894eb1
+  image: registry.ddbuild.io/agent-delivery/dd-pkg:v159349830-5b76aaad@sha256:8dbe9f8d9f386651bd6d29d0a0c56026ccdefccc42194109e711ae68d3ab00b5
   tags: ["arch:arm64"]
   variables:
     IMG_SIGNING: "false"
@@ -61,11 +61,10 @@ cargo clippy:
     - apt-get update && apt-get install -y --fix-missing --no-install-recommends golang-go
     - cd bottlecap
     # We need to do these separately because the fips feature is incompatible with the default feature.
-    - cargo clippy --workspace --features default
-    - cargo clippy --workspace --no-default-features --features fips
-    # The test-mode feature gates the bottlecap-test-mode binary via
-    # required-features, so no other job compiles it.
-    - cargo clippy --workspace --features default,test-mode
+    - cargo clippy --workspace --all-targets --features default
+    - cargo clippy --workspace --all-targets --no-default-features --features fips
+    # Also lint the feature-gated test-mode and mock-intake binaries.
+    - cargo clippy --workspace --all-targets --features default,test-mode,mock-intake
 
 {{ range $flavor := (ds "flavors").flavors }}
 
