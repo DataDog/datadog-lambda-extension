@@ -85,12 +85,14 @@ struct Shared {
     runtime_next: Arc<Mutex<Option<(String, String)>>>,
 }
 
-/// Ports the tracers call as soon as the runtime starts, which Lambda does once
-/// every extension has registered: the trace agent (`/info`) and the lifecycle
-/// API (`/lambda/hello`).
-pub const PORTS_PROBED_AT_REGISTER: [u16; 2] = [
+/// Ports the runtime can call as soon as it starts, which Lambda does once
+/// every extension has registered: the trace agent (`/info`), the lifecycle
+/// API (`/lambda/hello`) and, behind the Datadog wrapper, the Runtime API proxy
+/// (`/next`).
+pub const PORTS_PROBED_AT_REGISTER: [u16; 3] = [
     super::port_guard::TRACE_AGENT_PORT,
     super::port_guard::LIFECYCLE_PORT,
+    super::port_guard::PROXY_PORT,
 ];
 
 pub struct FakeExtensionsApi {
