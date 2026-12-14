@@ -45,6 +45,18 @@ enum InvocationNextProcessingMode {
     None,
 }
 
+/// The one INIT error when the proxy port is taken. The runtime still targets
+/// that address, so the message says what breaks and why.
+fn proxy_port_in_use_message(addr: &str, e: &std::io::Error) -> String {
+    format!(
+        "port {addr} is in use by another process, so the Datadog Runtime API proxy did not \
+        start. The runtime still sends its Runtime API calls to {addr} (set by \
+        /opt/datadog_wrapper or AWS_LWA_LAMBDA_RUNTIME_API_PROXY), so they go to that other \
+        process. AppSec and proxy-based instrumentation will not work, and the function can \
+        fail if that process is not a Runtime API proxy. Bind error: {e}"
+    )
+}
+
 pub async fn start(
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: InvocationProcessorHandle,
@@ -56,7 +68,7 @@ pub async fn start(
     // Bind here, so a taken port is a returned error, not a panic in the server task.
     let server = TcpListener::bind(&socket)
         .await
-        .map_err(|e| format!("can't bind {socket}: {e}"))?;
+        .map_err(|e| proxy_port_in_use_message(&socket.to_string(), &e))?;
     let shutdown_token = CancellationToken::new();
 
     let mut connector = HttpConnector::new();
@@ -640,7 +652,17 @@ mod tests {
 
         let result = start(aws_config, handle, None, propagator, false).await;
         let error = result.expect_err("the port is taken").to_string();
-        assert!(error.contains(&addr), "{error}");
+        assert!(
+            error.starts_with(&format!(
+                "port {addr} is in use by another process, so the Datadog Runtime API proxy \
+                did not start. The runtime still sends its Runtime API calls to {addr} "
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("AppSec and proxy-based instrumentation will not work"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

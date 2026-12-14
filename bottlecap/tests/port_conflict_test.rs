@@ -161,7 +161,7 @@ async fn runtime_api_proxy_port_9000_held() {
             ("AWS_LAMBDA_EXEC_WRAPPER", "/opt/datadog_wrapper"),
             ("DD_EXPERIMENTAL_ENABLE_PROXY", "true"),
         ],
-        Some("Failed to start the API runtime proxy"),
+        Some("so the Datadog Runtime API proxy did not start"),
     )
     .await;
 }
