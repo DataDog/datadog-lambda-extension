@@ -4,8 +4,9 @@ use crate::logs::aggregator_service::AggregatorHandle;
 use dogstatsd::api_key::ApiKeyFactory;
 use futures::future::join_all;
 use hyper::StatusCode;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use std::{io::Write, sync::Arc};
 use thiserror::Error as ThisError;
@@ -26,7 +27,9 @@ pub struct Flusher {
     endpoint: String,
     config: Arc<config::Config>,
     api_key_factory: Arc<ApiKeyFactory>,
-    headers: OnceCell<HeaderMap>,
+    // Shared with clones: `LogsFlusher::flush` clones each flusher.
+    headers: Arc<OnceCell<HeaderMap>>,
+    invalid_api_key_logged: Arc<AtomicBool>,
 }
 
 impl Flusher {
@@ -42,7 +45,8 @@ impl Flusher {
             endpoint,
             config,
             api_key_factory,
-            headers: OnceCell::new(),
+            headers: Arc::new(OnceCell::new()),
+            invalid_api_key_logged: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -94,11 +98,22 @@ impl Flusher {
         } else {
             format!("{}/api/v2/logs", self.endpoint)
         };
-        let headers = self.get_headers(api_key).await;
+        let mut headers = self.get_headers().await.clone();
+        // The key is not cached, so a reloaded secret takes effect on the next flush.
+        match HeaderValue::from_str(api_key) {
+            Ok(value) => {
+                headers.insert("DD-API-KEY", value);
+            }
+            // Log once: this runs per request, and the log line comes back as a log.
+            Err(e) if !self.invalid_api_key_logged.swap(true, Ordering::Relaxed) => {
+                error!("LOGS | API key is not a valid header value, omitting it: {e}");
+            }
+            Err(_) => {}
+        }
         self.client
             .post(&url)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))
-            .headers(headers.clone())
+            .headers(headers)
             .body(data)
     }
 
@@ -168,18 +183,10 @@ impl Flusher {
         }
     }
 
-    async fn get_headers(&self, api_key: &str) -> &HeaderMap {
+    async fn get_headers(&self) -> &HeaderMap {
         self.headers
             .get_or_init(move || async move {
                 let mut headers = HeaderMap::new();
-                match api_key.parse() {
-                    Ok(value) => {
-                        headers.insert("DD-API-KEY", value);
-                    }
-                    Err(e) => {
-                        error!("LOGS | API key is not a valid header value, omitting it: {e}");
-                    }
-                }
                 if !self.config.observability_pipelines_worker_logs_enabled {
                     headers.insert(
                         "DD-PROTOCOL",
@@ -347,16 +354,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_headers_omits_invalid_api_key() {
+    async fn create_request_omits_invalid_api_key_and_logs_once() {
         let flusher = Flusher::new(
             Arc::new(ApiKeyFactory::new("unused")),
             "https://http-intake.logs.datadoghq.com".to_string(),
             Arc::new(config::Config::default()),
             reqwest::Client::new(),
         );
-        let headers = flusher.get_headers("api-key\r\n").await;
-        assert!(headers.get("DD-API-KEY").is_none());
-        assert!(headers.get("Content-Type").is_some());
+        // `LogsFlusher::flush` works on a clone, so the clone must share the state.
+        let clone = flusher.clone();
+        let request = clone
+            .create_request(vec![], "api-key\r\n")
+            .await
+            .build()
+            .expect("request");
+        assert!(request.headers().get("DD-API-KEY").is_none());
+        assert!(request.headers().get("Content-Type").is_some());
+        assert!(flusher.invalid_api_key_logged.load(Ordering::Relaxed));
+        assert!(flusher.headers.get().is_some());
+
+        let request = flusher
+            .create_request(vec![], "valid-key")
+            .await
+            .build()
+            .expect("request");
+        assert_eq!(
+            request.headers().get("DD-API-KEY").expect("api key"),
+            "valid-key"
+        );
     }
 
     #[tokio::test]

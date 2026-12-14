@@ -130,6 +130,8 @@ impl Flusher {
         // Remove headers that are not needed for the proxy request
         headers.remove("host");
         headers.remove("content-length");
+        // Only the extension's own key goes out, even when it is invalid and omitted.
+        headers.remove("dd-api-key");
 
         headers.extend(self.get_headers(api_key).await.clone());
 
@@ -235,7 +237,7 @@ mod tests {
 
     use crate::config::Config;
     use crate::tags::provider::Provider;
-    use crate::traces::proxy_aggregator::Aggregator;
+    use crate::traces::proxy_aggregator::{Aggregator, ProxyRequest};
     use crate::traces::proxy_flusher::Flusher;
 
     #[tokio::test]
@@ -255,5 +257,22 @@ mod tests {
         );
         let headers = flusher.get_headers("api-key\r\n").await;
         assert!(headers.get("DD-API-KEY").is_none());
+
+        // A key the caller sent is not forwarded in its place.
+        let mut caller_headers = reqwest::header::HeaderMap::new();
+        caller_headers.insert("DD-API-KEY", "caller-key".parse().expect("header"));
+        let request = flusher
+            .create_request(
+                ProxyRequest {
+                    headers: caller_headers,
+                    body: bytes::Bytes::new(),
+                    target_url: "https://intake.example.com/v1".to_string(),
+                },
+                "api-key\r\n",
+            )
+            .await
+            .build()
+            .expect("request");
+        assert!(request.headers().get("DD-API-KEY").is_none());
     }
 }

@@ -1306,13 +1306,15 @@ fn start_metrics_flushers(
     }
 
     for (endpoint_url, api_keys) in &config.additional_endpoints {
-        let prefix_override = match DdUrl::new(endpoint_url.clone()) {
-            Ok(url) => MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None),
-            Err(err) => {
-                error!("Skipping invalid metrics additional endpoint: {err}");
-                continue;
-            }
+        // The parse error holds the raw URL, so log the redacted one.
+        let Ok(url) = DdUrl::new(endpoint_url.clone()) else {
+            error!(
+                "Skipping invalid metrics additional endpoint {:?}",
+                config::redact_url(endpoint_url)
+            );
+            continue;
         };
+        let prefix_override = MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None);
         let Ok(metrics_intake_url) = MetricsIntakeUrlPrefix::new(None, prefix_override) else {
             continue;
         };
@@ -1339,15 +1341,21 @@ fn start_metrics_flushers(
 fn metrics_intake_url_prefix(config: &Config) -> Option<MetricsIntakeUrlPrefix> {
     let prefix_override = if !config.dd_url.is_empty() {
         let url = DdDdUrl::new(config.dd_url.clone())
-            .inspect_err(|e| {
-                error!("Misconfiguration: invalid DD_DD_URL: {e}, metrics will not be sent");
+            .inspect_err(|_| {
+                error!(
+                    "Misconfiguration: invalid DD_DD_URL {:?}, metrics will not be sent",
+                    config::redact_url(&config.dd_url)
+                );
             })
             .ok()?;
         MetricsIntakeUrlPrefixOverride::maybe_new(None, Some(url))
     } else if !config.url.is_empty() {
         let url = DdUrl::new(config.url.clone())
-            .inspect_err(|e| {
-                error!("Misconfiguration: invalid DD_URL: {e}, metrics will not be sent");
+            .inspect_err(|_| {
+                error!(
+                    "Misconfiguration: invalid DD_URL {:?}, metrics will not be sent",
+                    config::redact_url(&config.url)
+                );
             })
             .ok()?;
         MetricsIntakeUrlPrefixOverride::maybe_new(Some(url), None)

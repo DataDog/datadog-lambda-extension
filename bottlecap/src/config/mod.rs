@@ -59,6 +59,23 @@ fn reject_zero_flush_interval(ext: &mut LambdaConfig) {
     }
 }
 
+/// Drops the userinfo, query and fragment of a URL, which can hold credentials, so the URL
+/// can go in a log line. It works on invalid URLs too.
+#[must_use]
+pub fn redact_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        format!("{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    }
+}
+
 /// Trims the site. Like datadog-agent, an invalid site or APM URL turns off what uses it
 /// instead of a fallback to another region: after this, an empty `site` or `apm_dd_url`
 /// means that data is not sent.
@@ -70,7 +87,8 @@ fn sanitize_intake_urls(config: &mut Config) {
     let mut site = raw_site.trim().to_string();
     if dogstatsd::datadog::Site::new(site.clone()).is_err() {
         tracing::error!(
-            "Misconfiguration: invalid site {raw_site:?}, data that uses the site will not be sent"
+            "Misconfiguration: invalid site {:?}, data that uses the site will not be sent",
+            redact_url(&raw_site)
         );
         site.clear();
     }
@@ -89,7 +107,7 @@ fn sanitize_intake_urls(config: &mut Config) {
     if !config.apm_dd_url.is_empty() && hyper::Uri::from_str(&config.apm_dd_url).is_err() {
         tracing::error!(
             "Misconfiguration: invalid APM URL {:?}, traces will not be sent",
-            config.apm_dd_url
+            redact_url(&config.apm_dd_url)
         );
         config.apm_dd_url.clear();
     }
@@ -560,6 +578,19 @@ mod lambda_config_tests {
             Ok(())
         });
         result.unwrap()
+    }
+
+    #[test]
+    fn redact_url_drops_credentials() {
+        assert_eq!(
+            redact_url("https://user:secret@bad host/path?token=abc#frag"),
+            "https://bad host/path"
+        );
+        assert_eq!(redact_url("user:secret@datadoghq.com"), "datadoghq.com");
+        assert_eq!(
+            redact_url("https://trace.agent.datadoghq.com/api/v0.2/traces"),
+            "https://trace.agent.datadoghq.com/api/v0.2/traces"
+        );
     }
 
     #[test]

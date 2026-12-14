@@ -99,20 +99,56 @@ one_wrong_field_costs_only_itself!(
 );
 one_wrong_field_costs_only_itself!(wrong_type_log_level, "DD_LOG_LEVEL", "[a]");
 
-/// An invalid `DD_SITE` with no URL override: like datadog-agent, nothing that
-/// derives its URL from the site is sent (no fallback to another region), and
-/// the extension still registers, reaches `/next` and exits cleanly.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(bottlecap_ports)]
-async fn invalid_site_does_not_crash_init() {
+/// A proxy that records the first line of every connection (a `CONNECT host:443`)
+/// and refuses it. As `DD_PROXY_HTTPS`, it makes a request to a real Datadog site
+/// visible, where the default closed-port proxy would make it fail unrecorded.
+async fn recording_proxy() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let recorder = std::sync::Arc::clone(&recorder);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                recorder.lock().unwrap().push(line);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+/// Run one invocation with `site` and no intake URL overrides, so every pipeline
+/// derives its URL from the site, then shut down cleanly. Returns the scenario and
+/// the connections the recording proxy saw.
+async fn run_on_site_without_overrides(site: &str) -> (Scenario, Vec<String>) {
     let s = Scenario::start(FaultMode::Ok).await;
+    let (proxy_url, proxy_seen) = recording_proxy().await;
     let mut bc = s
         .bottlecap()
         .remove_env("DD_DD_URL")
         .remove_env("DD_URL")
         .remove_env("DD_APM_DD_URL")
         .remove_env("DD_LOGS_CONFIG_LOGS_DD_URL")
-        .env("DD_SITE", "datadoghq.com/bad path")
+        .env("DD_PROXY_HTTPS", &proxy_url)
+        .env("DD_SITE", site)
         .spawn();
     let deadline = s
         .invoke("req-1", INVOKE_DEADLINE, 1, bc.startup_deadline())
@@ -125,13 +161,40 @@ async fn invalid_site_does_not_crash_init() {
         "no second /next within the {INVOKE_DEADLINE:?} invoke deadline. {}",
         bc.log_tail(40)
     );
+    // SHUTDOWN flushes, so every request is made by the time the process exits.
     s.shutdown_cleanly(&mut bc).await;
-    // Counting is the point here: no request of any kind may reach an intake.
+    let seen = proxy_seen.lock().unwrap().clone();
+    (s, seen)
+}
+
+/// Control for the test below: with a valid site and no overrides, the flush goes
+/// to that site through the proxy, so the proxy does see a send to a real site.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn valid_site_without_overrides_is_seen_by_the_proxy() {
+    let (_s, seen) = run_on_site_without_overrides("datadoghq.com").await;
+    assert!(
+        seen.iter().any(|line| line.contains("datadoghq.com")),
+        "the recording proxy saw no request to the site: {seen:?}"
+    );
+}
+
+/// An invalid `DD_SITE` with no URL override: like datadog-agent, nothing that
+/// derives its URL from the site is sent, and nothing falls back to another
+/// region. The extension still registers, reaches `/next` and exits cleanly.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn invalid_site_does_not_crash_init() {
+    let (s, seen) = run_on_site_without_overrides("datadoghq.com/bad path").await;
+    // Counting is the point here: no request of any kind may leave the extension.
+    assert!(
+        seen.is_empty(),
+        "data was sent through the proxy with an invalid site: {seen:?}"
+    );
     assert!(
         s.intake.requests().is_empty(),
-        "data was sent with an invalid site. Intake:\n{}\n{}",
-        s.intake.summary(),
-        bc.log_tail(40)
+        "data was sent with an invalid site. Intake:\n{}",
+        s.intake.summary()
     );
     let api_intake_requests: Vec<String> = s
         .api

@@ -46,7 +46,10 @@ impl StatsFlusher {
         } else {
             hyper::Uri::from_str(&stats_url)
                 .inspect_err(|e| {
-                    error!("STATS | Invalid stats URL {stats_url:?}: {e}, stats will not be sent");
+                    error!(
+                        "STATS | Invalid stats URL {:?}: {e}, stats will not be sent",
+                        config::redact_url(&stats_url)
+                    );
                 })
                 .ok()
         };

@@ -62,7 +62,10 @@ impl TraceFlusher {
             let url = match hyper::Uri::from_str(&trace_intake_url) {
                 Ok(url) => url,
                 Err(e) => {
-                    error!("TRACES | Skipping invalid additional endpoint {endpoint_url:?}: {e}");
+                    error!(
+                        "TRACES | Skipping invalid additional endpoint {:?}: {e}",
+                        crate::config::redact_url(&endpoint_url)
+                    );
                     continue;
                 }
             };
