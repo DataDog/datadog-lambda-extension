@@ -64,7 +64,10 @@ async fn my_fault() {
   request), never a log line. Print `bc.log_tail(40)` and `s.intake.summary()`
   in the message. One exception: a log line may prove that the fault was really
   injected (the port-conflict tests check that the held port conflicted), never
-  that the contract holds.
+  that the contract holds. `bc.wait_for_log` waits for such a line. It may also
+  wait for the extension to handle a call that it answers first (a tracer's
+  start- or end-invocation, a telemetry batch), when the next step must come
+  after it.
 - Bound a flush by the invocation or shutdown deadline, not by a number from
   an implementation.
 - Count every deadline from the instant its event was queued: use the `Instant` that `invoke`, `push_invoke` or `push_shutdown` returns, and `bc.startup_deadline()` for the first `/next`.
@@ -120,13 +123,14 @@ async fn my_fault() {
   `wait_for(n, pred, deadline)` (true only when `n` matching requests arrived by the `Instant`;
   `Slow` records a request before its delay),
   `wait_for_path`; `IntakeRequest::at` (arrival), `api_key()`, `decoded_body()`, `body_text()`,
-  `trace_ids()` (every span's trace ID in an `AgentPayload`) and `metric_names()` (a sketches or
-  series payload), each `Err` when the body does not decode. `SynBlackhole::start()` (backlog 1,
-  queue pre-filled), `is_saturated()`.
+  `spans()` (every span in an `AgentPayload`), `trace_ids()` (their trace IDs) and
+  `metric_names()` (a sketches or series payload), each `Err` when the body does not decode.
+  `SynBlackhole::start()` (backlog 1, queue pre-filled), `is_saturated()`.
 - `BottlecapProcess`: `scenario.bottlecap()` then `.intake(url)`, `.env`, `.envs`, `.remove_env`,
   `.managed_instance()` (also switches the fake API to its rules), `.flush_strategy(s)`,
   `.secret_from(credentials_url)`, `.spawn()`; `wait_for_exit(budget)` (kills on timeout),
-  `is_running()`, `kill()`, `stdout()`, `stderr()`, `log_tail(n)`, `log_contains`, `panic_lines()`,
+  `is_running()`, `kill()`, `stdout()`, `stderr()`, `log_tail(n)`, `log_contains`,
+  `wait_for_log(needle, deadline)`, `panic_lines()`,
   `assert_no_panic()`, `rss_kb()`, `hwm_kb()`, `cpu_ms()`, `uptime()`, `startup_deadline()`
   (`STARTUP_BUDGET` from before the spawn), `seen_running()` (start of the last poll that found
   the process running); `STARTUP_BUDGET`,
