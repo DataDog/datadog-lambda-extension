@@ -207,3 +207,66 @@ async fn invalid_site_does_not_crash_init() {
         "data was sent to the extensions API address: {api_intake_requests:?}"
     );
 }
+
+/// A flush strategy with interval 0 falls back to the default strategy. It
+/// must not reach `tokio::time::interval(0)`, which panics.
+macro_rules! zero_flush_interval_runs_and_flushes {
+    ($name:ident, $strategy:literal) => {
+        #[tokio::test(flavor = "multi_thread")]
+        #[serial_test::serial(bottlecap_ports)]
+        async fn $name() {
+            assert!(
+                runs_and_flushes_with_api_key(&[("DD_SERVERLESS_FLUSH_STRATEGY", $strategy)]).await
+            );
+        }
+    };
+}
+
+zero_flush_interval_runs_and_flushes!(periodically_zero_runs_and_flushes, "periodically,0");
+zero_flush_interval_runs_and_flushes!(end_zero_runs_and_flushes, "end,0");
+zero_flush_interval_runs_and_flushes!(continuously_zero_runs_and_flushes, "continuously,0");
+
+/// Managed Instance mode keeps a configured continuous strategy, so
+/// `continuously,0` reaches the flush interval there too.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn continuously_zero_runs_and_flushes_managed_instance() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s
+        .bottlecap()
+        .managed_instance()
+        .flush_strategy("continuously,0")
+        .spawn();
+    let startup = bc.startup_deadline();
+    assert!(
+        s.wait_next_or_exit(&mut bc, 1, startup).await,
+        "no /next poll. {}",
+        bc.log_tail(40)
+    );
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    // The fallback continuous interval is longer than the test, so the
+    // metric goes out with the flush at SHUTDOWN.
+    s.shutdown_cleanly(&mut bc).await;
+    let with_key = s
+        .intake
+        .wait_for(
+            1,
+            |r| {
+                r.path.contains(SKETCHES_PATH)
+                    && r.api_key() == Some(TEST_API_KEY)
+                    && r.metric_names()
+                        .unwrap()
+                        .iter()
+                        .any(|n| n == INVOCATIONS_METRIC)
+            },
+            Instant::now(),
+        )
+        .await;
+    assert!(
+        with_key,
+        "no {INVOCATIONS_METRIC} reached the intake. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+}
