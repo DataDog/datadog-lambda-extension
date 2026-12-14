@@ -14,16 +14,25 @@ use tracing::{debug, error, warn};
 /// Listen backlog for the local listeners; the kernel caps it at `net.core.somaxconn`.
 const LISTEN_BACKLOG: u32 = 1024;
 
-/// Binds a listening socket on `127.0.0.1:port`. Connections are accepted (and
-/// queued) from here on, before anything serves them.
+/// Binds a listening socket on `addr`. Connections are accepted (and queued)
+/// from here on, before anything serves them.
 ///
 /// Sets `SO_REUSEADDR` like `tokio::net::TcpListener::bind`. Must run inside
 /// the tokio runtime.
-pub fn bind_loopback(port: u16) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
+pub fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
     socket.set_reuseaddr(true)?;
-    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?;
+    socket.bind(addr)?;
     socket.listen(LISTEN_BACKLOG)
+}
+
+/// [`bind_listener`] on `127.0.0.1:port`.
+pub fn bind_loopback(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    bind_listener(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
 #[must_use]

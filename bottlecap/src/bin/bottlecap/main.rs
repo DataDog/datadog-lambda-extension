@@ -57,7 +57,7 @@ use bottlecap::{
         lambda::DurableContextUpdate,
     },
     otlp::{agent::Agent as OtlpAgent, should_enable_otlp_agent},
-    proxy::{interceptor, should_start_proxy},
+    proxy::{self, interceptor, should_start_proxy},
     secrets::decrypt,
     tags::{
         lambda::{self, tags::EXTENSION_VERSION},
@@ -152,6 +152,15 @@ async fn main() -> anyhow::Result<()> {
     let lifecycle_socket = LifecycleListener::bind()
         .inspect_err(|e| error!("Error starting lifecycle listener: {e:?}"))
         .ok();
+    // Behind the Datadog wrapper or LWA, the runtime's first `/next` goes to
+    // the Runtime API proxy. Without a socket here, the proxy binds it later.
+    let proxy_socket = if proxy::runtime_uses_proxy(&aws_config) {
+        interceptor::bind(&aws_config)
+            .inspect_err(|e| error!("Error binding API runtime proxy: {e:?}"))
+            .ok()
+    } else {
+        None
+    };
 
     let cloned_client = client.clone();
     let runtime_api = aws_config.runtime_api.clone();
@@ -207,6 +216,7 @@ async fn main() -> anyhow::Result<()> {
         cold_start_durations,
         trace_listener,
         lifecycle_socket,
+        proxy_socket,
     )
     .await
     {
@@ -351,6 +361,7 @@ async fn extension_loop_active(
     mut cold_start_durations: ColdStartDurations,
     trace_listener: Option<tokio::net::TcpListener>,
     lifecycle_socket: Option<tokio::net::TcpListener>,
+    proxy_socket: Option<tokio::net::TcpListener>,
 ) -> anyhow::Result<()> {
     let (mut event_bus, event_bus_tx) = EventBus::run();
 
@@ -488,6 +499,7 @@ async fn extension_loop_active(
         &invocation_processor_handle,
         appsec_processor.as_ref(),
         Arc::clone(&propagator),
+        proxy_socket,
     );
 
     let lifecycle_listener =
@@ -1435,8 +1447,10 @@ fn start_api_runtime_proxy(
     invocation_processor_handle: &InvocationProcessorHandle,
     appsec_processor: Option<&Arc<TokioMutex<AppSecProcessor>>>,
     propagator: Arc<DatadogCompositePropagator>,
+    proxy_socket: Option<tokio::net::TcpListener>,
 ) -> Option<CancellationToken> {
     if !should_start_proxy(config, Arc::clone(&aws_config)) {
+        // Dropping a socket bound before register frees the port.
         debug!("Skipping API runtime proxy, no LWA proxy or datadog wrapper found");
         return None;
     }
@@ -1448,6 +1462,7 @@ fn start_api_runtime_proxy(
         appsec_processor,
         propagator,
         config.ext.dsm_consume_enabled,
+        proxy_socket,
     )
     .ok()
 }

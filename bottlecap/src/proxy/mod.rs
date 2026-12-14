@@ -5,6 +5,33 @@ use crate::config::{Config, aws::AwsConfig};
 pub mod interceptor;
 pub mod tee_body;
 
+/// Whether the runtime sends its Runtime API calls to the proxy: Lambda Web
+/// Adapter is pointed at it, or `/opt/datadog_wrapper` reroutes
+/// `AWS_LAMBDA_RUNTIME_API` to it, which it does when
+/// `DD_EXPERIMENTAL_ENABLE_PROXY` or `DD_SERVERLESS_APPSEC_ENABLED` is on (see
+/// `scripts/datadog_wrapper`).
+///
+/// Reads only the environment, so the extension can bind the proxy port before
+/// it registers, ahead of the runtime's first `/next`.
+#[must_use]
+pub fn runtime_uses_proxy(aws_config: &AwsConfig) -> bool {
+    aws_config.aws_lwa_proxy_lambda_runtime_api.is_some()
+        || (aws_config
+            .exec_wrapper
+            .as_ref()
+            .is_some_and(|s| s.eq("/opt/datadog_wrapper"))
+            && wrapper_reroutes_runtime_api(
+                env::var("DD_EXPERIMENTAL_ENABLE_PROXY").ok().as_deref(),
+                env::var("DD_SERVERLESS_APPSEC_ENABLED").ok().as_deref(),
+            ))
+}
+
+/// The condition `scripts/datadog_wrapper` uses to reroute the Runtime API.
+fn wrapper_reroutes_runtime_api(experimental_proxy: Option<&str>, appsec: Option<&str>) -> bool {
+    experimental_proxy == Some("true")
+        || appsec.is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "t" | "true"))
+}
+
 /// Returns true if the proxy should be started.
 ///
 /// The proxy should be started if:
@@ -34,6 +61,22 @@ pub fn should_start_proxy(config: &Arc<Config>, aws_config: Arc<AwsConfig>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wrapper_reroutes_runtime_api_like_the_script() {
+        assert!(wrapper_reroutes_runtime_api(Some("true"), None));
+        assert!(!wrapper_reroutes_runtime_api(Some("TRUE"), None));
+        for appsec in ["1", "t", "true", "TRUE"] {
+            assert!(wrapper_reroutes_runtime_api(None, Some(appsec)), "{appsec}");
+        }
+        for appsec in ["0", "false", "yes", ""] {
+            assert!(
+                !wrapper_reroutes_runtime_api(None, Some(appsec)),
+                "{appsec}"
+            );
+        }
+        assert!(!wrapper_reroutes_runtime_api(None, None));
+    }
     use tokio::time::Instant;
 
     #[test]

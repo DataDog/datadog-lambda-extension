@@ -166,6 +166,35 @@ async fn tracer_call(
         .unwrap()
 }
 
+/// Behind `/opt/datadog_wrapper` with the proxy on, the runtime sends its
+/// first `/next` to the Runtime API proxy as soon as it starts, which Lambda
+/// does once every extension has registered. The proxy port must already be
+/// listening by then.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn proxy_listens_before_register_behind_datadog_wrapper() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s
+        .bottlecap()
+        .env("AWS_LAMBDA_EXEC_WRAPPER", "/opt/datadog_wrapper")
+        .env("DD_EXPERIMENTAL_ENABLE_PROXY", "true")
+        .spawn();
+
+    assert!(
+        s.api.wait_for_next_calls(1, bc.startup_deadline()).await,
+        "no /next poll. {}",
+        bc.log_tail(40)
+    );
+    assert_eq!(
+        s.api.listening_at_register(PROXY_PORT),
+        Some(true),
+        "the Runtime API proxy was not listening on {PROXY_PORT} when the extension registered. {}",
+        bc.log_tail(40)
+    );
+    bc.assert_no_panic();
+    bc.kill();
+}
+
 /// The .NET tracer consumes the trace headers returned by start-invocation.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]

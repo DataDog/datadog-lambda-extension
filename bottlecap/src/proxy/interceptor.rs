@@ -45,12 +45,23 @@ enum InvocationNextProcessingMode {
     None,
 }
 
+/// Binds the proxy's port, the LWA proxy address or `9000`. Connections are
+/// accepted (and queued) from here on, before the proxy serves.
+pub fn bind(aws_config: &AwsConfig) -> std::io::Result<TcpListener> {
+    crate::http::bind_listener(get_proxy_socket_address(
+        aws_config.aws_lwa_proxy_lambda_runtime_api.as_ref(),
+    ))
+}
+
+/// Starts the proxy on `listener`, from [`bind`], or binds the port itself
+/// when `None`.
 pub fn start(
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: InvocationProcessorHandle,
     appsec_processor: Option<Arc<Mutex<AppSecProcessor>>>,
     propagator: Arc<DatadogCompositePropagator>,
     dsm_consume_enabled: bool,
+    listener: Option<TcpListener>,
 ) -> Result<CancellationToken, Box<dyn std::error::Error>> {
     let socket = get_proxy_socket_address(aws_config.aws_lwa_proxy_lambda_runtime_api.as_ref());
     let shutdown_token = CancellationToken::new();
@@ -77,9 +88,12 @@ pub fn start(
     let tasks_clone = tasks.clone();
     let shutdown_token_clone = shutdown_token.clone();
     tokio::spawn(async move {
-        let server = TcpListener::bind(&socket)
-            .await
-            .expect("Failed to bind socket");
+        let server = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(&socket)
+                .await
+                .expect("Failed to bind socket"),
+        };
         let router = make_router(state);
         debug!("PROXY | Starting API runtime proxy on {socket}");
         axum::serve(server, router)
@@ -757,6 +771,7 @@ mod tests {
             appsec_processor,
             propagator,
             config.ext.dsm_consume_enabled,
+            None,
         )
         .expect("Failed to start API runtime proxy");
         let https = HttpConnector::new();
