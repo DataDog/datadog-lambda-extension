@@ -281,8 +281,7 @@ impl ContextBuffer {
         } else {
             // `UniversalInstrumentationStart` event hasn't occurred yet, this is good,
             // push the Invoke event to the queue and return `None`
-            self.invoke_events_request_ids
-                .push_back(request_id.to_owned());
+            Self::push_request_id(&mut self.invoke_events_request_ids, request_id);
             None
         }
     }
@@ -350,10 +349,24 @@ impl ContextBuffer {
         } else {
             // `UniversalInstrumentationEnd` hasn't occurred yet, this is bad,
             // push the `PlatformRuntimeDone` event to the queue and return `None`
-            self.platform_runtime_done_events_request_ids
-                .push_back(request_id.to_owned());
+            Self::push_request_id(
+                &mut self.platform_runtime_done_events_request_ids,
+                request_id,
+            );
             None
         }
+    }
+
+    /// Adds a request ID to a FIFO pairing queue. If the queue is full, the oldest one is
+    /// removed, as `insert` does for contexts.
+    ///
+    /// Only a universal instrumentation event pops these queues. A runtime that never sends
+    /// one would otherwise add an entry per invocation for the sandbox's lifetime.
+    fn push_request_id(queue: &mut VecDeque<String>, request_id: &str) {
+        if queue.len() == queue.capacity() {
+            queue.pop_front();
+        }
+        queue.push_back(request_id.to_owned());
     }
 
     // ========================================================================
@@ -925,6 +938,37 @@ mod tests {
                 .front()
                 .unwrap(),
             &request_id2
+        );
+    }
+
+    #[test]
+    fn test_pairing_queues_are_bounded() {
+        let mut buffer = ContextBuffer::with_capacity(2);
+        let invoke_capacity = buffer.invoke_events_request_ids.capacity();
+        let runtime_done_capacity = buffer.platform_runtime_done_events_request_ids.capacity();
+
+        // Invocations of a runtime that never sends a universal instrumentation event.
+        let invocations = invoke_capacity.max(runtime_done_capacity) + 3;
+        for i in 0..invocations {
+            let request_id = format!("req-{i}");
+            assert!(buffer.pair_invoke_event(&request_id).is_none());
+            assert!(
+                buffer
+                    .pair_platform_runtime_done_event(&request_id)
+                    .is_none()
+            );
+        }
+
+        let newest = format!("req-{}", invocations - 1);
+        assert_eq!(buffer.invoke_events_request_ids.len(), invoke_capacity);
+        assert_eq!(buffer.invoke_events_request_ids.back(), Some(&newest));
+        assert_eq!(
+            buffer.platform_runtime_done_events_request_ids.len(),
+            runtime_done_capacity
+        );
+        assert_eq!(
+            buffer.platform_runtime_done_events_request_ids.back(),
+            Some(&newest)
         );
     }
 
