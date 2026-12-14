@@ -65,6 +65,8 @@ const RESOURCE_KEY: &str = "resource";
 #[derive(Debug, Clone)]
 pub struct Lambda {
     tags_map: HashMap<String, String>,
+    // Built once: the trace processor reads it for every trace payload.
+    function_tags_map: HashMap<String, String>,
 }
 
 fn arch_to_platform<'a>() -> &'a str {
@@ -227,8 +229,11 @@ impl Lambda {
         config: Arc<config::Config>,
         metadata: &HashMap<String, String>,
     ) -> Self {
+        let tags_map = tags_from_env(HashMap::new(), config, metadata);
+        let function_tags_map = build_function_tags_map(&tags_map);
         Lambda {
-            tags_map: tags_from_env(HashMap::new(), config, metadata),
+            tags_map,
+            function_tags_map,
         }
     }
 
@@ -256,15 +261,18 @@ impl Lambda {
     }
 
     #[must_use]
-    pub fn get_function_tags_map(&self) -> HashMap<String, String> {
-        let tags = self
-            .tags_map
-            .iter()
-            .map(|(k, v)| format!("{k}:{v}"))
-            .collect::<Vec<String>>()
-            .join(",");
-        HashMap::from_iter([(FUNCTION_TAGS_KEY.to_string(), tags)])
+    pub fn get_function_tags_map(&self) -> &HashMap<String, String> {
+        &self.function_tags_map
     }
+}
+
+fn build_function_tags_map(tags_map: &HashMap<String, String>) -> HashMap<String, String> {
+    let tags = tags_map
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<String>>()
+        .join(",");
+    HashMap::from_iter([(FUNCTION_TAGS_KEY.to_string(), tags)])
 }
 
 /// Identify the runtime family for a given runtime identifier (as provided by the [`RUNTIME_VAR`] environment
@@ -413,6 +421,29 @@ mod tests {
         let runtime = resolve_runtime_from_proc("", &path.to_string_lossy());
         fs::remove_file(&path).unwrap();
         assert_eq!(runtime, "provided.al2023");
+    }
+
+    #[test]
+    fn test_function_tags_map_matches_tags_map() {
+        let metadata = HashMap::from([(
+            FUNCTION_ARN_KEY.to_string(),
+            "arn:aws:lambda:us-west-2:123456789012:function:my-function".to_string(),
+        )]);
+        let config = Arc::new(Config {
+            tags: HashMap::from([("key1".to_string(), "value1".to_string())]),
+            ..Config::default()
+        });
+        let tags = Lambda::new_from_config(config, &metadata);
+        let expected = tags
+            .get_tags_map()
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<String>>()
+            .join(",");
+        assert_eq!(
+            tags.get_function_tags_map(),
+            &HashMap::from([(FUNCTION_TAGS_KEY.to_string(), expected)])
+        );
     }
 
     #[test]
