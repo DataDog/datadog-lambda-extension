@@ -1,6 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::appsec::DeferredProcessor as AppSecDeferredProcessor;
 use crate::appsec::processor::Processor as AppSecProcessor;
 use crate::appsec::processor::context::HoldArguments;
 use crate::config;
@@ -32,7 +33,6 @@ use regex::Regex;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::SendError;
 use tracing::{debug, error};
@@ -733,7 +733,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
 pub struct SendingTraceProcessor {
     /// The [`AppSecProcessor`] to use for security-processing the traces, if
     /// configured.
-    pub appsec: Option<Arc<Mutex<AppSecProcessor>>>,
+    pub appsec: Option<AppSecDeferredProcessor>,
     /// The [`TraceProcessor`]  to use for transforming raw traces into
     /// [`SendDataBuilderInfo`]s before flushing.
     pub processor: Arc<dyn TraceProcessor + Send + Sync>,
@@ -755,8 +755,11 @@ impl SendingTraceProcessor {
         body_size: usize,
         span_pointers: Option<Vec<SpanPointer>>,
     ) -> Result<(), SendError<SendDataBuilderInfo>> {
-        traces = if let Some(appsec) = &self.appsec {
-            let mut appsec = appsec.lock().await;
+        let mut appsec = match &self.appsec {
+            Some(appsec) => Some(appsec.lock().await),
+            None => None,
+        };
+        traces = if let Some(appsec) = appsec.as_deref_mut().and_then(Option::as_mut) {
             traces.into_iter().filter_map(|mut trace| {
                 let Some(span) = AppSecProcessor::service_entry_span_mut(&mut trace) else {
                     return Some(trace);
@@ -792,6 +795,7 @@ impl SendingTraceProcessor {
         } else {
             traces
         };
+        drop(appsec);
 
         if traces.is_empty() {
             debug!("TRACE_PROCESSOR | no traces left to be sent, skipping...");
