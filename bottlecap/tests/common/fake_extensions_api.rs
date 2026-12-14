@@ -20,6 +20,10 @@
 //! It also answers any other request with `202`, so the same port can stand in
 //! for the Datadog intake when a test does not need a `FaultIntake`.
 //!
+//! As the Runtime API, after [`set_runtime_next`](FakeExtensionsApi::set_runtime_next) it
+//! answers `GET /2018-06-01/runtime/invocation/next` with the event and request ID it was given.
+//! Until then, it answers that call with `202`.
+//!
 //! It also plays Lambda's Telemetry API sender: `send_telemetry` posts a batch
 //! to the extension's listener (the port and path of the subscribe URI). Like
 //! Lambda, it delivers nothing until a subscribe call was accepted, and then
@@ -77,6 +81,8 @@ struct Shared {
     /// Whether the trace agent port accepted a connection while the first
     /// register request was handled, `None` until then.
     trace_agent_listening_at_register: Arc<Mutex<Option<bool>>>,
+    /// Request ID and event served to the runtime's `/next`, `None` to answer `202`.
+    runtime_next: Arc<Mutex<Option<(String, String)>>>,
 }
 
 pub struct FakeExtensionsApi {
@@ -125,11 +131,13 @@ impl FakeExtensionsApi {
             telemetry_url: Arc::new(Mutex::new(None)),
             telemetry_types: Arc::new(Mutex::new(Vec::new())),
             trace_agent_listening_at_register: Arc::new(Mutex::new(None)),
+            runtime_next: Arc::new(Mutex::new(None)),
         };
         let router = Router::new()
             .route("/2020-01-01/extension/register", post(register))
             .route("/2020-01-01/extension/event/next", get(next))
             .route("/2022-07-01/telemetry", put(subscribe))
+            .route("/2018-06-01/runtime/invocation/next", get(runtime_next))
             .fallback(any(accept_anything))
             .with_state(shared.clone());
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -151,6 +159,12 @@ impl FakeExtensionsApi {
                 .build()
                 .expect("telemetry client"),
         }
+    }
+
+    /// Serve `body` with `request_id` to the runtime's `/next` until the next call.
+    pub fn set_runtime_next(&self, request_id: &str, body: String) {
+        *self.shared.runtime_next.lock().expect("runtime next lock") =
+            Some((request_id.to_string(), body));
     }
 
     /// `host:port`, the value for `AWS_LAMBDA_RUNTIME_API`.
@@ -559,6 +573,25 @@ async fn next(
         // Lambda never sends an event type the extension did not register for.
         eprintln!("fake extensions api: dropped an unregistered {event_type} event");
     }
+}
+
+async fn runtime_next(State(shared): State<Shared>) -> axum::response::Response {
+    record(&shared, "GET", "/2018-06-01/runtime/invocation/next");
+    let next = shared
+        .runtime_next
+        .lock()
+        .expect("runtime next lock")
+        .clone();
+    let Some((request_id, body)) = next else {
+        return (StatusCode::ACCEPTED, "{}").into_response();
+    };
+    let mut response = body.into_response();
+    for (name, value) in crate::fixtures::events::lwa_next_headers(&request_id) {
+        response
+            .headers_mut()
+            .insert(name, value.parse().expect("header value"));
+    }
+    response
 }
 
 async fn accept_anything(
