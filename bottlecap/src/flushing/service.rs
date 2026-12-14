@@ -142,9 +142,9 @@ impl FlushingService {
         }
     }
 
-    /// Loads the API key before a bounded flush. The metrics flushers read
-    /// the key through the factory directly, so they must not own its first
-    /// load. See [`get_api_key`](crate::flushing::get_api_key).
+    /// Loads the API key right before the metrics flushers read it through the
+    /// factory directly, so they do not start a load that a deadline can cut.
+    /// See [`get_api_key`](crate::flushing::get_api_key).
     async fn load_api_key(&self) {
         crate::flushing::get_api_key(&self.api_key_factory).await;
     }
@@ -247,7 +247,6 @@ impl FlushingService {
 
     #[allow(clippy::too_many_lines)]
     async fn await_handles_inner(&mut self) -> bool {
-        self.load_api_key().await;
         let mut joinset = tokio::task::JoinSet::new();
         let mut flush_error = false;
 
@@ -324,6 +323,8 @@ impl FlushingService {
             }
         }
 
+        // The metrics redrive reads the key through the factory directly.
+        self.load_api_key().await;
         // Await metrics handles with retry
         for handle in self.handles.metric_flush_handles.drain(..) {
             let mf = self.metrics_flushers.clone();
@@ -436,6 +437,8 @@ impl FlushingService {
     /// redrive them, so the return value is the only signal that data was
     /// drained without reaching the intake.
     async fn flush_blocking_inner(&self, force_stats: bool) -> bool {
+        // Before the aggregators drain, so a slow first load that runs out of
+        // time leaves their data for the next flush.
         self.load_api_key().await;
         // A failed handle means the aggregator task is gone and its buffered
         // metrics are lost, so report them as undelivered and continue with an
@@ -455,6 +458,9 @@ impl FlushingService {
             }
         };
 
+        // `flush_metrics` sends from tasks it spawns. When the deadline cuts the
+        // flush, those tasks are detached, not cancelled: they finish or fail on
+        // their own, bounded by the client timeouts, and are not redriven.
         let metrics_futures: Vec<_> = self
             .metrics_flushers
             .iter()

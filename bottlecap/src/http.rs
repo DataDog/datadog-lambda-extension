@@ -22,15 +22,29 @@ pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
             "Unable to parse proxy configuration: {}, no proxy will be used",
             e
         );
-        create_reqwest_client_builder()
-            .ok()
-            .and_then(|builder| {
-                builder
-                    .timeout(Duration::from_secs(config.flush_timeout))
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .build()
-                    .ok()
-            })
+        fallback_client(config)
+    })
+}
+
+/// A client without the proxy and TLS settings, with the same timeouts.
+fn fallback_client(config: &config::Config) -> reqwest::Client {
+    let timeout = Duration::from_secs(config.flush_timeout);
+    let built = create_reqwest_client_builder().and_then(|builder| {
+        Ok(builder
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()?)
+    });
+    built.unwrap_or_else(|e| {
+        error!("Unable to build the fallback HTTP client: {e}, using reqwest's default TLS");
+        // The same TLS setup as `reqwest::Client::new()`, which this used before,
+        // plus the timeouts. `Client::default()` fails in the same way, so it is
+        // only the last resort.
+        #[allow(clippy::disallowed_methods)]
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
             .unwrap_or_default()
     })
 }
@@ -45,6 +59,7 @@ pub fn get_client_without_redirects(config: &Arc<config::Config>) -> Option<reqw
             error!("Unable to parse proxy configuration: {e}, no proxy will be used");
             Ok::<_, Box<dyn Error>>(
                 create_reqwest_client_builder()?
+                    .timeout(Duration::from_secs(config.flush_timeout))
                     .connect_timeout(CONNECT_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
                     .build()?,
