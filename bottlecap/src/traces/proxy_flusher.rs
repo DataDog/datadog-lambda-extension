@@ -1,8 +1,7 @@
 use dogstatsd::api_key::ApiKeyFactory;
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderValue;
 use std::{error::Error, sync::Arc};
 use thiserror::Error as ThisError;
-use tokio::sync::OnceCell;
 use tokio::{sync::Mutex, task::JoinSet};
 
 use tracing::{debug, error, info};
@@ -27,9 +26,8 @@ pub struct Flusher {
     client: reqwest::Client,
     aggregator: Arc<Mutex<Aggregator>>,
     config: Arc<config::Config>,
-    tags_provider: Arc<provider::Provider>,
     api_key_factory: Arc<ApiKeyFactory>,
-    additional_tags_header: OnceCell<HeaderValue>,
+    additional_tags_header: Option<HeaderValue>,
 }
 
 impl Flusher {
@@ -40,40 +38,21 @@ impl Flusher {
         config: Arc<config::Config>,
         client: reqwest::Client,
     ) -> Self {
+        let additional_tags_header = HeaderValue::from_str(&format!(
+            "_dd.origin:lambda;functionname:{}",
+            tags_provider
+                .get_canonical_resource_name()
+                .unwrap_or_default()
+        ))
+        .inspect_err(|_| error!("PROXY_FLUSHER | The function name is not a valid header value"))
+        .ok();
         Flusher {
             client,
             aggregator,
             config,
-            tags_provider,
             api_key_factory,
-            additional_tags_header: OnceCell::new(),
+            additional_tags_header,
         }
-    }
-
-    /// The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
-    async fn get_headers(&self, api_key: &str) -> HeaderMap {
-        let additional_tags = self
-            .additional_tags_header
-            .get_or_init(|| async {
-                format!(
-                    "_dd.origin:lambda;functionname:{}",
-                    self.tags_provider
-                        .get_canonical_resource_name()
-                        .unwrap_or_default()
-                )
-                .parse()
-                .expect("Failed to parse additional tags header")
-            })
-            .await;
-
-        let mut headers = HeaderMap::new();
-        if let Ok(value) = HeaderValue::from_str(api_key) {
-            headers.insert("DD-API-KEY", value);
-        } else {
-            error!("PROXY_FLUSHER | The API key is not a valid header value");
-        }
-        headers.insert(DD_ADDITIONAL_TAGS_HEADER, additional_tags.clone());
-        headers
     }
 
     pub async fn flush(
@@ -102,7 +81,7 @@ impl Flusher {
         } else {
             let mut aggregator = self.aggregator.lock().await;
             for pr in aggregator.get_batch() {
-                requests.push(self.create_request(pr, api_key.as_str()).await);
+                requests.push(self.create_request(pr, api_key.as_str()));
             }
         }
 
@@ -115,18 +94,22 @@ impl Flusher {
         Self::get_failed_requests(send_results)
     }
 
-    async fn create_request(
-        &self,
-        request: ProxyRequest,
-        api_key: &str,
-    ) -> reqwest::RequestBuilder {
+    fn create_request(&self, request: ProxyRequest, api_key: &str) -> reqwest::RequestBuilder {
         let mut headers = request.headers.clone();
 
         // Remove headers that are not needed for the proxy request
         headers.remove("host");
         headers.remove("content-length");
 
-        headers.extend(self.get_headers(api_key).await);
+        if let Some(additional_tags) = &self.additional_tags_header {
+            headers.insert(DD_ADDITIONAL_TAGS_HEADER, additional_tags.clone());
+        }
+        // The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
+        if let Ok(value) = HeaderValue::from_str(api_key) {
+            headers.insert("DD-API-KEY", value);
+        } else {
+            error!("PROXY_FLUSHER | The API key is not a valid header value");
+        }
 
         self.client
             .post(&request.target_url)

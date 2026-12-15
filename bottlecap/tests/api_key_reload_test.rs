@@ -211,4 +211,10 @@ async fn proxy_flusher_sends_the_rotated_api_key() {
         "rotation.before",
         "rotation.after",
     );
+    for sent in intake.requests_to("/api/v2/exposures") {
+        assert_eq!(
+            sent.header("X-Datadog-Additional-Tags"),
+            Some("_dd.origin:lambda;functionname:test")
+        );
+    }
 }
