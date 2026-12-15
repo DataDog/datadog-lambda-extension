@@ -4,7 +4,7 @@ use crate::logs::aggregator_service::AggregatorHandle;
 use dogstatsd::api_key::ApiKeyFactory;
 use futures::future::join_all;
 use hyper::StatusCode;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use std::error::Error;
 use std::time::Instant;
 use std::{io::Write, sync::Arc};
@@ -94,11 +94,16 @@ impl Flusher {
         } else {
             format!("{}/api/v2/logs", self.endpoint)
         };
-        let headers = self.get_headers(api_key).await;
+        let mut headers = self.get_headers().await.clone();
+        if let Ok(value) = HeaderValue::from_str(api_key) {
+            headers.insert("DD-API-KEY", value);
+        } else {
+            error!("LOGS | The API key is not a valid header value");
+        }
         self.client
             .post(&url)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))
-            .headers(headers.clone())
+            .headers(headers)
             .body(data)
     }
 
@@ -168,14 +173,11 @@ impl Flusher {
         }
     }
 
-    async fn get_headers(&self, api_key: &str) -> &HeaderMap {
+    /// The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
+    async fn get_headers(&self) -> &HeaderMap {
         self.headers
             .get_or_init(move || async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    "DD-API-KEY",
-                    api_key.parse().expect("failed to parse header"),
-                );
                 if !self.config.observability_pipelines_worker_logs_enabled {
                     headers.insert(
                         "DD-PROTOCOL",
