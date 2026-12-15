@@ -51,6 +51,11 @@ impl Flusher {
             error!("LOGS | Skipping flushing: Failed to resolve API key");
             return vec![];
         };
+        let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
+            error!("LOGS | Skipping flushing: The API key is not a valid header value");
+            return vec![];
+        };
+        api_key_header.set_sensitive(true);
 
         let mut set = JoinSet::new();
 
@@ -59,7 +64,7 @@ impl Flusher {
                 if batch.is_empty() {
                     continue;
                 }
-                let req = self.create_request(batch.clone(), api_key.as_str()).await;
+                let req = self.create_request(batch.clone(), &api_key_header).await;
                 set.spawn(async move { Self::send(req).await });
             }
         }
@@ -88,18 +93,18 @@ impl Flusher {
         failed_requests
     }
 
-    async fn create_request(&self, data: Vec<u8>, api_key: &str) -> reqwest::RequestBuilder {
+    async fn create_request(
+        &self,
+        data: Vec<u8>,
+        api_key: &HeaderValue,
+    ) -> reqwest::RequestBuilder {
         let url = if self.config.observability_pipelines_worker_logs_enabled {
             self.endpoint.clone()
         } else {
             format!("{}/api/v2/logs", self.endpoint)
         };
         let mut headers = self.get_headers().await.clone();
-        if let Ok(value) = HeaderValue::from_str(api_key) {
-            headers.insert("DD-API-KEY", value);
-        } else {
-            error!("LOGS | The API key is not a valid header value");
-        }
+        headers.insert("DD-API-KEY", api_key.clone());
         self.client
             .post(&url)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))

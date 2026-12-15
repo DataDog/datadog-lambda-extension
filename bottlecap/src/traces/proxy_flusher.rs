@@ -69,6 +69,17 @@ impl Flusher {
             }
             return None;
         };
+        let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
+            error!(
+                "PROXY_FLUSHER | The API key is not a valid header value, dropping aggregated data and skipping flush."
+            );
+            {
+                let mut aggregator = self.aggregator.lock().await;
+                aggregator.clear();
+            }
+            return None;
+        };
+        api_key_header.set_sensitive(true);
 
         let mut join_set = JoinSet::new();
         let mut requests = Vec::<reqwest::RequestBuilder>::new();
@@ -81,7 +92,7 @@ impl Flusher {
         } else {
             let mut aggregator = self.aggregator.lock().await;
             for pr in aggregator.get_batch() {
-                requests.push(self.create_request(pr, api_key.as_str()));
+                requests.push(self.create_request(pr, &api_key_header));
             }
         }
 
@@ -94,7 +105,11 @@ impl Flusher {
         Self::get_failed_requests(send_results)
     }
 
-    fn create_request(&self, request: ProxyRequest, api_key: &str) -> reqwest::RequestBuilder {
+    fn create_request(
+        &self,
+        request: ProxyRequest,
+        api_key: &HeaderValue,
+    ) -> reqwest::RequestBuilder {
         let mut headers = request.headers.clone();
 
         // Remove headers that are not needed for the proxy request
@@ -105,11 +120,7 @@ impl Flusher {
             headers.insert(DD_ADDITIONAL_TAGS_HEADER, additional_tags.clone());
         }
         // The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
-        if let Ok(value) = HeaderValue::from_str(api_key) {
-            headers.insert("DD-API-KEY", value);
-        } else {
-            error!("PROXY_FLUSHER | The API key is not a valid header value");
-        }
+        headers.insert("DD-API-KEY", api_key.clone());
 
         self.client
             .post(&request.target_url)

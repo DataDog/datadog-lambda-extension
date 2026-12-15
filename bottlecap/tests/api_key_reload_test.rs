@@ -164,11 +164,7 @@ async fn logs_flusher_sends_the_rotated_api_key() {
 #[tokio::test]
 async fn proxy_flusher_sends_the_rotated_api_key() {
     let intake = FaultIntake::start(FaultMode::Ok).await;
-    let config = Arc::new(Config {
-        api_key: OLD_KEY.to_string(),
-        site: "datadoghq.com".to_string(),
-        ..Config::default()
-    });
+    let config = Arc::new(Config::default());
     let tags = Arc::new(Provider::new(
         Arc::clone(&config),
         LAMBDA_RUNTIME_SLUG.to_string(),
