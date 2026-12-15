@@ -10,7 +10,7 @@
 )]
 
 //! A rotated API key (`DD_API_KEY_SECRET_RELOAD_INTERVAL`) reaches the metrics, logs and proxy
-//! flushers.
+//! flushers, including the logs and proxy retries of requests that failed before the rotation.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -19,12 +19,13 @@ mod harness;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bottlecap::LAMBDA_RUNTIME_SLUG;
 use bottlecap::config::Config;
 use bottlecap::logs::flusher::Flusher as LogsEndpointFlusher;
 use bottlecap::tags::provider::Provider;
 use bottlecap::traces::proxy_aggregator::{Aggregator as ProxyAggregator, ProxyRequest};
 use bottlecap::traces::proxy_flusher::Flusher as ProxyFlusher;
+use bottlecap::{FLUSH_RETRY_COUNT, LAMBDA_RUNTIME_SLUG};
+use bytes::Bytes;
 use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use dogstatsd::aggregator::AggregatorService;
 use dogstatsd::api_key::ApiKeyFactory;
@@ -127,43 +128,27 @@ async fn metrics_flusher_sends_the_rotated_api_key() {
     );
 }
 
-#[tokio::test]
-async fn logs_flusher_sends_the_rotated_api_key() {
-    let intake = FaultIntake::start(FaultMode::Ok).await;
+fn logs_flusher(intake: &FaultIntake) -> (LogsEndpointFlusher, Arc<Mutex<String>>) {
     let config = Arc::new(Config {
         logs_config_use_compression: false,
         ..Config::default()
     });
     let (api_key_factory, secret) = rotating_key_factory();
-    // Flushes the same `Flusher` twice. `LogsFlusher` clones it on every flush, which would hide
-    // a cached key.
     let flusher = LogsEndpointFlusher::new(api_key_factory, intake.url(), config, client());
-    let batch = |text: &str| {
-        Some(Arc::new(vec![
-            format!(r#"[{{"message":"{text}"}}]"#).into_bytes(),
-        ]))
-    };
-
-    assert!(
-        flusher.flush(batch("rotation.before")).await.is_empty(),
-        "{}",
-        intake.summary()
-    );
-
-    rotate(&secret).await;
-
-    assert!(
-        flusher.flush(batch("rotation.after")).await.is_empty(),
-        "{}",
-        intake.summary()
-    );
-
-    assert_keys_rotated(&intake, "/api/v2/logs", "rotation.before", "rotation.after");
+    (flusher, secret)
 }
 
-#[tokio::test]
-async fn proxy_flusher_sends_the_rotated_api_key() {
-    let intake = FaultIntake::start(FaultMode::Ok).await;
+fn logs_batch(text: &str) -> Option<Arc<Vec<Bytes>>> {
+    Some(Arc::new(vec![Bytes::from(format!(
+        r#"[{{"message":"{text}"}}]"#
+    ))]))
+}
+
+fn proxy_flusher() -> (
+    ProxyFlusher,
+    Arc<AsyncMutex<ProxyAggregator>>,
+    Arc<Mutex<String>>,
+) {
     let config = Arc::new(Config::default());
     let tags = Arc::new(Provider::new(
         Arc::clone(&config),
@@ -179,26 +164,96 @@ async fn proxy_flusher_sends_the_rotated_api_key() {
         api_key_factory,
         Arc::clone(&aggregator),
         tags,
-        Arc::clone(&config),
+        config,
         client(),
     );
+    (flusher, aggregator, secret)
+}
 
-    let request = |flag: &str| {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("content-type", "application/json".parse().unwrap());
-        ProxyRequest {
-            headers,
-            body: format!(r#"{{"exposures":[{{"flag":{{"key":"{flag}"}}}}]}}"#).into(),
-            target_url: format!("{}/api/v2/exposures", intake.url()),
-        }
-    };
+fn proxy_request(intake: &FaultIntake, flag: &str) -> ProxyRequest {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    ProxyRequest {
+        headers,
+        body: format!(r#"{{"exposures":[{{"flag":{{"key":"{flag}"}}}}]}}"#).into(),
+        target_url: format!("{}/api/v2/exposures", intake.url()),
+    }
+}
 
-    aggregator.lock().await.add(request("rotation.before"));
+/// Every attempt before the rotation fails with the old key; the retry after it must use the new
+/// key.
+fn assert_retry_used_rotated_key(intake: &FaultIntake, path: &str) {
+    let sent = intake.requests_to(path);
+    let keys: Vec<_> = sent.iter().map(IntakeRequest::api_key).collect();
+    let mut expected = vec![Some(OLD_KEY); FLUSH_RETRY_COUNT];
+    expected.push(Some(NEW_KEY));
+    assert_eq!(keys, expected, "{}", intake.summary());
+}
+
+#[tokio::test]
+async fn logs_flusher_sends_the_rotated_api_key() {
+    let intake = FaultIntake::start(FaultMode::Ok).await;
+    // Flushes the same `Flusher` twice. `LogsFlusher` clones it on every flush, which would hide
+    // a cached key.
+    let (flusher, secret) = logs_flusher(&intake);
+
+    assert!(
+        flusher
+            .flush(logs_batch("rotation.before"))
+            .await
+            .is_empty(),
+        "{}",
+        intake.summary()
+    );
+
+    rotate(&secret).await;
+
+    assert!(
+        flusher.flush(logs_batch("rotation.after")).await.is_empty(),
+        "{}",
+        intake.summary()
+    );
+
+    assert_keys_rotated(&intake, "/api/v2/logs", "rotation.before", "rotation.after");
+}
+
+#[tokio::test]
+async fn logs_flusher_retries_with_the_rotated_api_key() {
+    let intake = FaultIntake::start(FaultMode::Status(500)).await;
+    let (flusher, secret) = logs_flusher(&intake);
+
+    let failed = flusher.flush(logs_batch("rotation.retry")).await;
+    assert_eq!(failed.len(), 1, "{}", intake.summary());
+
+    rotate(&secret).await;
+    intake.set_mode(FaultMode::Ok);
+
+    assert!(
+        flusher.flush(Some(Arc::new(failed))).await.is_empty(),
+        "{}",
+        intake.summary()
+    );
+
+    assert_retry_used_rotated_key(&intake, "/api/v2/logs");
+}
+
+#[tokio::test]
+async fn proxy_flusher_sends_the_rotated_api_key() {
+    let intake = FaultIntake::start(FaultMode::Ok).await;
+    let (flusher, aggregator, secret) = proxy_flusher();
+
+    aggregator
+        .lock()
+        .await
+        .add(proxy_request(&intake, "rotation.before"));
     assert!(flusher.flush(None).await.is_none(), "{}", intake.summary());
 
     rotate(&secret).await;
 
-    aggregator.lock().await.add(request("rotation.after"));
+    aggregator
+        .lock()
+        .await
+        .add(proxy_request(&intake, "rotation.after"));
     assert!(flusher.flush(None).await.is_none(), "{}", intake.summary());
 
     assert_keys_rotated(
@@ -213,4 +268,28 @@ async fn proxy_flusher_sends_the_rotated_api_key() {
             Some("_dd.origin:lambda;functionname:test")
         );
     }
+}
+
+#[tokio::test]
+async fn proxy_flusher_retries_with_the_rotated_api_key() {
+    let intake = FaultIntake::start(FaultMode::Status(500)).await;
+    let (flusher, aggregator, secret) = proxy_flusher();
+
+    aggregator
+        .lock()
+        .await
+        .add(proxy_request(&intake, "rotation.retry"));
+    let failed = flusher.flush(None).await.unwrap_or_default();
+    assert_eq!(failed.len(), 1, "{}", intake.summary());
+
+    rotate(&secret).await;
+    intake.set_mode(FaultMode::Ok);
+
+    assert!(
+        flusher.flush(Some(failed)).await.is_none(),
+        "{}",
+        intake.summary()
+    );
+
+    assert_retry_used_rotated_key(&intake, "/api/v2/exposures");
 }

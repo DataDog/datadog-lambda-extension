@@ -18,7 +18,6 @@ use crate::{
 #[derive(ThisError, Debug)]
 #[error("{message}")]
 pub struct FailedProxyRequestError {
-    pub request: reqwest::RequestBuilder,
     pub message: String,
 }
 
@@ -57,8 +56,8 @@ impl Flusher {
 
     pub async fn flush(
         &self,
-        retry_requests: Option<Vec<reqwest::RequestBuilder>>,
-    ) -> Option<Vec<reqwest::RequestBuilder>> {
+        retry_requests: Option<Vec<ProxyRequest>>,
+    ) -> Option<Vec<ProxyRequest>> {
         let Some(api_key) = self.api_key_factory.get_api_key().await else {
             error!(
                 "PROXY_FLUSHER | Failed to resolve API key, dropping aggregated data and skipping flush."
@@ -81,33 +80,36 @@ impl Flusher {
         };
         api_key_header.set_sensitive(true);
 
-        let mut join_set = JoinSet::new();
-        let mut requests = Vec::<reqwest::RequestBuilder>::new();
-
         // If there are any requests to retry, start with those
-        if retry_requests.as_ref().is_some_and(|r| !r.is_empty()) {
+        let requests = if retry_requests.as_ref().is_some_and(|r| !r.is_empty()) {
             let retries = retry_requests.unwrap_or_default();
             debug!("PROXY_FLUSHER | Retrying {} failed requests", retries.len());
-            requests = retries;
+            retries
         } else {
             let mut aggregator = self.aggregator.lock().await;
-            for pr in aggregator.get_batch() {
-                requests.push(self.create_request(pr, &api_key_header));
-            }
-        }
+            aggregator.get_batch()
+        };
 
+        // Failed requests are returned unbuilt so a retry gets the API key current at that time.
+        let mut join_set = JoinSet::new();
         for request in requests {
-            join_set.spawn(async move { Self::send(request).await });
+            let request_builder = self.create_request(&request, &api_key_header);
+            join_set.spawn(async move {
+                match Self::send(request_builder).await {
+                    Err(e) if e.is::<FailedProxyRequestError>() => Some(request),
+                    _ => None,
+                }
+            });
         }
 
-        let send_results = join_set.join_all().await;
-
-        Self::get_failed_requests(send_results)
+        let failed_requests: Vec<ProxyRequest> =
+            join_set.join_all().await.into_iter().flatten().collect();
+        (!failed_requests.is_empty()).then_some(failed_requests)
     }
 
     fn create_request(
         &self,
-        request: ProxyRequest,
+        request: &ProxyRequest,
         api_key: &HeaderValue,
     ) -> reqwest::RequestBuilder {
         let mut headers = request.headers.clone();
@@ -126,7 +128,7 @@ impl Flusher {
             .post(&request.target_url)
             .headers(headers)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))
-            .body(request.body)
+            .body(request.body.clone())
     }
 
     async fn send(request: reqwest::RequestBuilder) -> Result<(), Box<dyn Error + Send>> {
@@ -162,7 +164,6 @@ impl Flusher {
                             "PROXY_FLUSHER | Request failed with status {status} to {url}: {body_string} after {attempts} attempts"
                         );
                         return Err(Box::new(FailedProxyRequestError {
-                            request,
                             message: format!("Request failed with status {status}: {body_string}"),
                         }));
                     }
@@ -179,37 +180,11 @@ impl Flusher {
                         );
 
                         return Err(Box::new(FailedProxyRequestError {
-                            request,
                             message: e.to_string(),
                         }));
                     }
                 }
             }
         }
-    }
-
-    /// Given a vector of results from the `send` method, return a vector of failed requests
-    /// if there are any.
-    ///
-    /// Failed requests should be retried later.
-    fn get_failed_requests(
-        results: Vec<Result<(), Box<dyn Error + Send>>>,
-    ) -> Option<Vec<reqwest::RequestBuilder>> {
-        let mut failed_requests: Vec<reqwest::RequestBuilder> = Vec::new();
-        for result in results {
-            // There is no cleaner way to do this, so it's deeply nested.
-            if let Err(e) = result
-                && let Some(fpre) = e.downcast_ref::<FailedProxyRequestError>()
-                && let Some(request) = fpre.request.try_clone()
-            {
-                failed_requests.push(request);
-            }
-        }
-
-        if failed_requests.is_empty() {
-            return None;
-        }
-
-        Some(failed_requests)
     }
 }

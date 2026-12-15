@@ -100,7 +100,8 @@ async fn dsm_pipeline_stats_roundtrip_through_mock_intake() {
     let failed = flusher.flush(None).await;
     assert!(
         failed.is_none(),
-        "flush reported failed requests: {failed:?}"
+        "flush reported {:?} failed requests",
+        failed.as_ref().map(Vec::len)
     );
 
     let payloads = mock_intake.pipeline_stats_payloads();
