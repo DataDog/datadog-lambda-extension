@@ -9,8 +9,8 @@
     clippy::expect_used
 )]
 
-//! `DD_TAGS_OVERRIDE_METRIC_TAGS`: a `DD_TAGS` key replaces the same key on a
-//! metric that the function sends to `DogStatsD`.
+//! `DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS`: listed keys are dropped from metrics the
+//! function sends to `DogStatsD`, so the extension's value is the only one shipped.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -22,16 +22,21 @@ use std::net::UdpSocket;
 const INVOKE_DEADLINE: Duration = secs(10);
 const SKETCHES_PATH: &str = "/api/beta/sketches";
 const METRIC: &str = "site.hits";
+const INVOCATIONS_METRIC: &str = "aws.lambda.enhanced.invocations";
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
-async fn dd_tags_value_replaces_metric_tag() {
+async fn drop_tags_removes_metric_tag_but_not_enhanced_tags() {
     let s = Scenario::start(FaultMode::Ok).await;
     let mut bc = s
         .bottlecap()
         .envs([
             ("DD_TAGS", "website_id:ours"),
-            ("DD_TAGS_OVERRIDE_METRIC_TAGS", "true"),
+            // `cold_start` is set by the extension on enhanced metrics, which must keep it.
+            (
+                "DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS",
+                "website_id,cold_start",
+            ),
         ])
         .spawn();
     let deadline = s
@@ -56,25 +61,32 @@ async fn dd_tags_value_replaces_metric_tag() {
     // the datagram was read.
     s.shutdown_cleanly(&mut bc).await;
 
-    let tags = s
-        .intake
-        .requests_to(SKETCHES_PATH)
+    let tags_of = |name: &str| {
+        s.intake
+            .requests_to(SKETCHES_PATH)
+            .iter()
+            .filter(|r| r.api_key() == Some(TEST_API_KEY))
+            .find_map(|r| r.metric_tags(name).unwrap())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {name} reached the intake. Intake:\n{}\n{}",
+                    s.intake.summary(),
+                    bc.log_tail(40)
+                )
+            })
+    };
+
+    let tags = tags_of(METRIC);
+    let website_ids: Vec<_> = tags
         .iter()
-        .filter(|r| r.api_key() == Some(TEST_API_KEY))
-        .find_map(|r| r.metric_tags(METRIC).unwrap())
-        .unwrap_or_else(|| {
-            panic!(
-                "no {METRIC} reached the intake. Intake:\n{}\n{}",
-                s.intake.summary(),
-                bc.log_tail(40)
-            )
-        });
+        .filter(|t| t.starts_with("website_id"))
+        .collect();
+    assert_eq!(website_ids, ["website_id:ours"], "tags: {tags:?}");
+    assert!(tags.iter().any(|t| t == "route:a"), "tags: {tags:?}");
+
+    let enhanced = tags_of(INVOCATIONS_METRIC);
     assert!(
-        tags.iter().any(|t| t == "website_id:ours") && tags.iter().any(|t| t == "route:a"),
-        "missing the DD_TAGS or the metric's own tag: {tags:?}"
-    );
-    assert!(
-        !tags.iter().any(|t| t == "website_id:theirs"),
-        "the metric's website_id was not replaced: {tags:?}"
+        enhanced.iter().any(|t| t.starts_with("cold_start:")),
+        "the drop list reached an enhanced metric: {enhanced:?}"
     );
 }
