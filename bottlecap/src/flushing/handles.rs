@@ -6,6 +6,9 @@ use libdd_trace_protobuf::pb;
 use libdd_trace_utils::send_data::SendData;
 use tokio::task::JoinHandle;
 
+use crate::logs::flusher::LogsRetryBatch;
+use crate::traces::proxy_aggregator::ProxyRequest;
+
 /// Batch of metrics that failed to flush and need to be retried.
 #[derive(Debug)]
 pub struct MetricsRetryBatch {
@@ -27,12 +30,12 @@ pub struct MetricsRetryBatch {
 pub struct FlushHandles {
     /// Handles for trace flush operations. Returns failed traces for retry.
     pub trace_flush_handles: Vec<JoinHandle<Vec<SendData>>>,
-    /// Handles for log flush operations. Returns failed request builders for retry.
-    pub log_flush_handles: Vec<JoinHandle<Vec<reqwest::RequestBuilder>>>,
+    /// Handles for log flush operations. Returns failed log batches for retry.
+    pub log_flush_handles: Vec<JoinHandle<Vec<LogsRetryBatch>>>,
     /// Handles for metrics flush operations. Returns batch info for retry.
     pub metric_flush_handles: Vec<JoinHandle<MetricsRetryBatch>>,
-    /// Handles for proxy flush operations. Returns failed request builders for retry.
-    pub proxy_flush_handles: Vec<JoinHandle<Vec<reqwest::RequestBuilder>>>,
+    /// Handles for proxy flush operations. Returns failed proxy requests for retry.
+    pub proxy_flush_handles: Vec<JoinHandle<Vec<ProxyRequest>>>,
     /// Handles for stats flush operations. Returns failed stats payloads for retry.
     pub stats_flush_handles: Vec<JoinHandle<Vec<pb::ClientStatsPayload>>>,
 }
