@@ -381,6 +381,20 @@ impl Lambda {
         let total_elapsed_time = cpu_data_end.total_time_ms - cpu_data_offset.total_time_ms;
         let elapsed_time_per_core = total_elapsed_time / num_cores;
         let total_idle_time = cpu_data_end.total_idle_time_ms - cpu_data_offset.total_idle_time_ms;
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("unable to poll clock, unrecoverable")
+            .as_secs()
+            .try_into()
+            .unwrap_or_default();
+
+        // The core count does not depend on the window length
+        let mut metrics = vec![Metric::new(
+            constants::NUM_CORES_METRIC.into(),
+            MetricValue::distribution(num_cores),
+            tags.clone(),
+            Some(now),
+        )];
 
         // A window of a few clock ticks can only read as 0%, 50%, or 100%, so it is not meaningful
         if elapsed_time_per_core < MIN_CPU_UTILIZATION_WINDOW_MS {
@@ -388,17 +402,14 @@ impl Lambda {
                 "CPU time window too short ({} ms per core), skipping CPU utilization metrics",
                 elapsed_time_per_core
             );
+            if let Err(e) = aggr.insert_batch(metrics) {
+                error!("Failed to insert cpu utilization metrics: {}", e);
+            }
             return;
         }
 
         let mut max_idle_time = 0.0;
         let mut min_idle_time = f64::MAX;
-        let now = std::time::UNIX_EPOCH
-            .elapsed()
-            .expect("unable to poll clock, unrecoverable")
-            .as_secs()
-            .try_into()
-            .unwrap_or_default();
         for (cpu_name, cpu_idle_time) in &cpu_data_end.individual_cpu_idle_times {
             if let Some(cpu_idle_time_offset) =
                 cpu_data_offset.individual_cpu_idle_times.get(cpu_name)
@@ -437,7 +448,7 @@ impl Lambda {
         // Multiply by num_cores to report in terms of cores
         let cpu_total_utilization = cpu_total_utilization_decimal * num_cores;
 
-        let metrics = vec![
+        metrics.extend([
             Metric::new(
                 constants::CPU_TOTAL_UTILIZATION_PCT_METRIC.into(),
                 MetricValue::distribution(cpu_total_utilization_pct),
@@ -447,12 +458,6 @@ impl Lambda {
             Metric::new(
                 constants::CPU_TOTAL_UTILIZATION_METRIC.into(),
                 MetricValue::distribution(cpu_total_utilization),
-                tags.clone(),
-                Some(now),
-            ),
-            Metric::new(
-                constants::NUM_CORES_METRIC.into(),
-                MetricValue::distribution(num_cores),
                 tags.clone(),
                 Some(now),
             ),
@@ -468,7 +473,7 @@ impl Lambda {
                 tags,
                 Some(now),
             ),
-        ];
+        ]);
 
         if let Err(e) = aggr.insert_batch(metrics) {
             error!("Failed to insert cpu utilization metrics: {}", e);
@@ -1743,7 +1748,7 @@ mod tests {
             None,
         );
 
-        // No metrics should be created
+        // Only the core count should be created
         assert!(
             metrics_aggr
                 .get_entry_by_id(
@@ -1755,6 +1760,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert_sketch(&metrics_aggr, constants::NUM_CORES_METRIC, 2.0, now).await;
     }
 
     #[tokio::test]
