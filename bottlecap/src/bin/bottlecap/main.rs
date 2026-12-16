@@ -89,7 +89,7 @@ use dogstatsd::{
     },
     dogstatsd::{DogStatsD, DogStatsDConfig},
     flusher::{Flusher as MetricsFlusher, FlusherConfig as MetricsFlusherConfig},
-    metric::{EMPTY_TAGS, SortedTags},
+    metric::{EMPTY_TAGS, SortedTags, normalize_tag_key},
 };
 use reqwest::Client;
 use std::{collections::hash_map, env, path::Path, str::FromStr, sync::Arc};
@@ -1206,7 +1206,8 @@ fn start_logs_agent(
 }
 
 /// Keys for `DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS`. A `key:value` entry is a key, not
-/// a tag, so only the part before the `:` is kept, with a warning.
+/// a tag, so only the part before the `:` is kept, with a warning. Entries that
+/// normalize to an empty key (e.g. `123`) are skipped with a warning.
 fn custom_metrics_drop_tag_keys(entries: &[String]) -> Vec<String> {
     let with_value: Vec<&str> = entries
         .iter()
@@ -1218,11 +1219,16 @@ fn custom_metrics_drop_tag_keys(entries: &[String]) -> Vec<String> {
             "DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS takes tag keys; using only the key of {with_value:?}"
         );
     }
-    let keys: Vec<String> = entries
+    let (keys, unmatchable): (Vec<String>, Vec<String>) = entries
         .iter()
         .map(|e| e.split(':').next().unwrap_or_default().trim().to_string())
         .filter(|k| !k.is_empty())
-        .collect();
+        .partition(|k| normalize_tag_key(k).next().is_some());
+    if !unmatchable.is_empty() {
+        warn!(
+            "DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS entries {unmatchable:?} normalize to an empty tag key and match nothing"
+        );
+    }
     if !keys.is_empty() {
         debug!("Dropping these tag keys from DogStatsD metrics: {keys:?}");
     }
@@ -1496,8 +1502,8 @@ mod custom_metrics_drop_tag_keys_tests {
     use super::custom_metrics_drop_tag_keys;
 
     #[test]
-    fn keeps_the_key_of_key_value_entries() {
-        let entries = ["website_id", "team:a", ":x"].map(String::from);
+    fn keeps_the_key_of_key_value_entries_and_skips_empty_keys() {
+        let entries = ["website_id", "team:a", ":x", "123", "!!"].map(String::from);
         assert_eq!(
             custom_metrics_drop_tag_keys(&entries),
             vec!["website_id".to_string(), "team".to_string()]
