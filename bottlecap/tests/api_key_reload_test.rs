@@ -10,7 +10,8 @@
 )]
 
 //! A rotated API key (`DD_API_KEY_SECRET_RELOAD_INTERVAL`) reaches the metrics, logs and proxy
-//! flushers, including the logs and proxy retries of requests that failed before the rotation.
+//! flushers, including the logs and proxy retries of requests that failed before the rotation, and
+//! the logs and proxy flushers keep their data when the key can't be resolved.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -128,14 +129,28 @@ async fn metrics_flusher_sends_the_rotated_api_key() {
     );
 }
 
-fn logs_flusher(intake: &FaultIntake) -> (LogsEndpointFlusher, Arc<Mutex<String>>) {
+/// The resolver never returns a key, standing in for a secret that can't be loaded.
+fn unresolvable_key_factory() -> Arc<ApiKeyFactory> {
+    Arc::new(ApiKeyFactory::new_from_resolver(
+        Arc::new(|| Box::pin(async { None })),
+        None,
+    ))
+}
+
+fn logs_flusher_with_key(
+    intake: &FaultIntake,
+    api_key_factory: Arc<ApiKeyFactory>,
+) -> LogsEndpointFlusher {
     let config = Arc::new(Config {
         logs_config_use_compression: false,
         ..Config::default()
     });
+    LogsEndpointFlusher::new(api_key_factory, intake.url(), config, client())
+}
+
+fn logs_flusher(intake: &FaultIntake) -> (LogsEndpointFlusher, Arc<Mutex<String>>) {
     let (api_key_factory, secret) = rotating_key_factory();
-    let flusher = LogsEndpointFlusher::new(api_key_factory, intake.url(), config, client());
-    (flusher, secret)
+    (logs_flusher_with_key(intake, api_key_factory), secret)
 }
 
 fn logs_batch(text: &str) -> Option<Arc<Vec<Bytes>>> {
@@ -149,6 +164,14 @@ fn proxy_flusher() -> (
     Arc<AsyncMutex<ProxyAggregator>>,
     Arc<Mutex<String>>,
 ) {
+    let (api_key_factory, secret) = rotating_key_factory();
+    let (flusher, aggregator) = proxy_flusher_with_key(api_key_factory);
+    (flusher, aggregator, secret)
+}
+
+fn proxy_flusher_with_key(
+    api_key_factory: Arc<ApiKeyFactory>,
+) -> (ProxyFlusher, Arc<AsyncMutex<ProxyAggregator>>) {
     let config = Arc::new(Config::default());
     let tags = Arc::new(Provider::new(
         Arc::clone(&config),
@@ -159,7 +182,6 @@ fn proxy_flusher() -> (
         )]),
     ));
     let aggregator = Arc::new(AsyncMutex::new(ProxyAggregator::default()));
-    let (api_key_factory, secret) = rotating_key_factory();
     let flusher = ProxyFlusher::new(
         api_key_factory,
         Arc::clone(&aggregator),
@@ -167,7 +189,7 @@ fn proxy_flusher() -> (
         config,
         client(),
     );
-    (flusher, aggregator, secret)
+    (flusher, aggregator)
 }
 
 fn proxy_request(intake: &FaultIntake, flag: &str) -> ProxyRequest {
@@ -292,4 +314,46 @@ async fn proxy_flusher_retries_with_the_rotated_api_key() {
     );
 
     assert_retry_used_rotated_key(&intake, "/api/v2/exposures");
+}
+
+#[tokio::test]
+async fn logs_flusher_keeps_batches_when_the_key_cannot_be_resolved() {
+    let intake = FaultIntake::start(FaultMode::Ok).await;
+    let flusher = logs_flusher_with_key(&intake, unresolvable_key_factory());
+    let batches = logs_batch("no.key");
+
+    let kept = flusher.flush(batches.clone()).await;
+    assert_eq!(kept, *batches.unwrap());
+
+    let kept_again = flusher.flush(Some(Arc::new(kept.clone()))).await;
+    assert_eq!(kept_again, kept);
+
+    assert!(
+        intake.requests_to("/api/v2/logs").is_empty(),
+        "{}",
+        intake.summary()
+    );
+}
+
+#[tokio::test]
+async fn proxy_flusher_keeps_requests_when_the_key_cannot_be_resolved() {
+    let intake = FaultIntake::start(FaultMode::Ok).await;
+    let (flusher, aggregator) = proxy_flusher_with_key(unresolvable_key_factory());
+
+    aggregator
+        .lock()
+        .await
+        .add(proxy_request(&intake, "no.key"));
+    let kept = flusher.flush(None).await.unwrap_or_default();
+    assert_eq!(kept.len(), 1);
+
+    let kept_again = flusher.flush(Some(kept)).await.unwrap_or_default();
+    assert_eq!(kept_again.len(), 1);
+    assert_eq!(kept_again[0].body, proxy_request(&intake, "no.key").body);
+
+    assert!(
+        intake.requests_to("/api/v2/exposures").is_empty(),
+        "{}",
+        intake.summary()
+    );
 }

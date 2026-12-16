@@ -58,37 +58,26 @@ impl Flusher {
         &self,
         retry_requests: Option<Vec<ProxyRequest>>,
     ) -> Option<Vec<ProxyRequest>> {
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
-            error!(
-                "PROXY_FLUSHER | Failed to resolve API key, dropping aggregated data and skipping flush."
-            );
-            {
-                let mut aggregator = self.aggregator.lock().await;
-                aggregator.clear();
+        // If there are any requests to retry, start with those
+        let requests = match retry_requests {
+            Some(retries) if !retries.is_empty() => {
+                debug!("PROXY_FLUSHER | Retrying {} failed requests", retries.len());
+                retries
             }
-            return None;
+            _ => self.aggregator.lock().await.get_batch(),
+        };
+
+        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+            error!("PROXY_FLUSHER | Failed to resolve API key, skipping flush and retrying later.");
+            return (!requests.is_empty()).then_some(requests);
         };
         let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
             error!(
-                "PROXY_FLUSHER | The API key is not a valid header value, dropping aggregated data and skipping flush."
+                "PROXY_FLUSHER | The API key is not a valid header value, dropping data and skipping flush."
             );
-            {
-                let mut aggregator = self.aggregator.lock().await;
-                aggregator.clear();
-            }
             return None;
         };
         api_key_header.set_sensitive(true);
-
-        // If there are any requests to retry, start with those
-        let requests = if retry_requests.as_ref().is_some_and(|r| !r.is_empty()) {
-            let retries = retry_requests.unwrap_or_default();
-            debug!("PROXY_FLUSHER | Retrying {} failed requests", retries.len());
-            retries
-        } else {
-            let mut aggregator = self.aggregator.lock().await;
-            aggregator.get_batch()
-        };
 
         // Failed requests are returned unbuilt so a retry gets the API key current at that time.
         let mut join_set = JoinSet::new();

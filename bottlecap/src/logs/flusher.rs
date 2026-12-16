@@ -59,8 +59,15 @@ impl Flusher {
     /// Returns the batches that failed to send and should be retried.
     pub async fn flush(&self, batches: Option<Arc<Vec<Bytes>>>) -> Vec<Bytes> {
         let Some(api_key) = self.api_key_factory.get_api_key().await else {
-            error!("LOGS | Skipping flushing: Failed to resolve API key");
-            return vec![];
+            error!("LOGS | Skipping flushing: Failed to resolve API key, will retry later");
+            return batches
+                .map(|b| {
+                    b.iter()
+                        .filter(|batch| !batch.is_empty())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
         };
         let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
             error!("LOGS | Skipping flushing: The API key is not a valid header value");
@@ -82,9 +89,8 @@ impl Flusher {
         }
 
         let mut failed_batches = Vec::new();
-        // A non-`FailedRequestError` here means the task completed but reported an error
-        // it doesn't want redriven (e.g. could-not-clone); a `FailedRequestError` is a
-        // bounded retry exhaustion and the batch must be re-queued for the next cycle.
+        // A `FailedRequestError` is a bounded retry exhaustion and the batch must be re-queued
+        // for the next cycle. Any other error is one that retrying won't fix.
         for (result, batch) in set.join_all().await {
             if let Err(e) = result {
                 if e.is::<FailedRequestError>() {
