@@ -311,3 +311,39 @@ async fn backend_owned_stats_rescues_errored_sampled_out_trace() {
         s.intake.summary()
     );
 }
+
+/// A secret lookup whose AWS credentials endpoint never answers must not hold
+/// the Invoke phase: the lookup gives up and `/next` is called before the
+/// deadline.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn hung_aws_credentials_endpoint_does_not_hold_next() {
+    // The kernel completes the handshake, but nothing ever reads or answers.
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let credentials_url = format!("http://{}/credentials", hung.local_addr().unwrap());
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().secret_from(&credentials_url).spawn();
+    let deadline = s
+        .invoke("req-1", secs(10), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+
+    let released = end_invocation_and_wait(&s, "req-1", true, 2, deadline).await;
+    // Proves the fault was injected: the extension connected to the hung endpoint.
+    hung.set_nonblocking(true).unwrap();
+    let called_credentials = hung.accept().is_ok();
+
+    let exit = s.shutdown(&mut bc).await;
+    bc.assert_no_panic();
+    assert!(
+        called_credentials,
+        "the extension never called the credentials endpoint. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        released,
+        "a hung AWS credentials endpoint held /next past the invoke deadline. {}",
+        bc.log_tail(40)
+    );
+    assert!(exit.is_some_and(|e| e.success()), "exit {exit:?}");
+}
