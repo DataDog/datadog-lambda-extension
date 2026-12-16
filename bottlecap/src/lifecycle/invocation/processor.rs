@@ -201,9 +201,27 @@ impl Processor {
         self.dsm_processor = Some(dsm_processor);
     }
 
-    /// Given a `request_id`, creates the context and adds the enhanced metric offsets to the context buffer.
+    /// Called for the Invoke event from `/next`. Sets up the invocation unless
+    /// `PlatformStart` was processed first and already did.
     ///
     pub fn on_invoke_event(&mut self, request_id: String) {
+        self.start_invocation(request_id);
+    }
+
+    /// Sets up the invocation: creates its context, sets the init tags, starts the enhanced
+    /// metrics, counts the invocation and pairs the tracer's start-invocation call.
+    ///
+    /// In On-Demand mode the Invoke event and `PlatformStart` reach the processor in either
+    /// order, so both call this and the first one does the setup. Managed Instance mode has no
+    /// Invoke event, so `PlatformStart` always does it. Only this function creates a context
+    /// with a request ID, so an existing context means the setup already ran. The context is
+    /// released at `platform.report`, which Lambda sends only after the extension's next `/next`
+    /// call, so the second of the two events always finds it.
+    fn start_invocation(&mut self, request_id: String) {
+        if self.context_buffer.get(&request_id).is_some() {
+            return;
+        }
+
         // See `first_invocation_metric_status`.
         let is_first_on_demand_invocation = !self.aws_config.is_managed_instance_mode()
             && matches!(
@@ -552,12 +570,11 @@ impl Processor {
         }
     }
 
-    /// Given a `request_id` and the time of the platform start, add the start time to the context buffer.
+    /// Given a `request_id` and the time of the platform start, sets up the invocation if the
+    /// Invoke event hasn't yet, and adds the start time to its context.
     ///
     pub fn on_platform_start(&mut self, request_id: String, time: DateTime<Utc>) {
-        if self.aws_config.is_managed_instance_mode() {
-            self.on_invoke_event(request_id.clone());
-        }
+        self.start_invocation(request_id.clone());
 
         let start_time: i64 = SystemTime::from(time)
             .duration_since(UNIX_EPOCH)
@@ -943,7 +960,7 @@ impl Processor {
                 .await;
             }
             ReportMetrics::OnDemand(metrics) => {
-                self.handle_ondemand_report(request_id, metrics, timestamp);
+                self.handle_ondemand_report(request_id, metrics, timestamp, status);
             }
         }
 
@@ -1035,6 +1052,7 @@ impl Processor {
         request_id: &String,
         metrics: OnDemandReportMetrics,
         timestamp: i64,
+        status: Status,
     ) {
         // If the invocation hit the memory limit, increment the OOM metric. This catches
         // OOM-induced failures that don't surface through a runtime-specific log line or a
@@ -1042,7 +1060,9 @@ impl Processor {
         // pattern reported in datadog-lambda-extension#1237 (Node). Best-effort dedup
         // against the other two detection paths is handled by `try_increment_oom_metric`
         // (it can still double-count in edge cases — see that function's doc).
-        if metrics.max_memory_used_mb == metrics.memory_size_mb {
+        // A successful invocation can sit at the limit without running out of memory, for
+        // example a JVM whose heap fills the memory size, so it is not counted.
+        if status != Status::Success && metrics.max_memory_used_mb == metrics.memory_size_mb {
             debug!(
                 "Invocation Processor | PlatformReport | Last invocation hit memory limit. Incrementing OOM metric."
             );
@@ -1614,7 +1634,8 @@ impl Processor {
     /// Several detection paths can fire for the same invocation:
     /// 1. A runtime-specific OOM log line (logs processor → `Event::OutOfMemory`)
     /// 2. `error_type == "Runtime.OutOfMemory"` in `PlatformRuntimeDone`
-    /// 3. `max_memory_used_mb == memory_size_mb` in `PlatformReport`
+    /// 3. `max_memory_used_mb == memory_size_mb` in `PlatformReport`, for an invocation
+    ///    that did not succeed
     ///
     /// When `request_id` is supplied AND the matching context is still in the
     /// buffer, the per-invocation `Context::oom_emitted` flag guarantees one
@@ -2685,7 +2706,12 @@ mod tests {
         // Processor receives the platform report event
         // This should set the init duration metric as the processor is initalized
         // with init_duration_metric_emitted set to false
-        processor.handle_ondemand_report(&"req-1".to_string(), report_metrics, timestamp);
+        processor.handle_ondemand_report(
+            &"req-1".to_string(),
+            report_metrics,
+            timestamp,
+            Status::Success,
+        );
 
         // Check that the init duration metric was inserted into the aggregator
         let tags = dogstatsd::metric::SortedTags::parse("init_type:on-demand").ok();
@@ -2725,7 +2751,12 @@ mod tests {
         };
 
         // A warm invocation has no init_duration_ms, so nothing should be emitted
-        processor.handle_ondemand_report(&"req-1".to_string(), report_metrics, timestamp);
+        processor.handle_ondemand_report(
+            &"req-1".to_string(),
+            report_metrics,
+            timestamp,
+            Status::Success,
+        );
 
         // Check that an init duration metric was NOT inserted into the aggregator
         assert!(!processor.init_duration_metric_emitted);
@@ -2769,6 +2800,7 @@ mod tests {
             &"req-1".to_string(),
             report_metrics,
             platform_report_timestamp,
+            Status::Success,
         );
 
         // Filter for metrics with the "on-demand" init type
@@ -3528,8 +3560,9 @@ mod tests {
         );
     }
 
-    /// In `handle_ondemand_report`, when `max_memory_used_mb == memory_size_mb`,
-    /// the OOM metric should be incremented exactly once for that invocation.
+    /// In `handle_ondemand_report`, when a failed invocation has
+    /// `max_memory_used_mb == memory_size_mb`, the OOM metric should be incremented
+    /// exactly once for that invocation.
     #[tokio::test]
     async fn test_handle_ondemand_report_emits_oom_on_memory_equality() {
         let mut p = setup();
@@ -3551,7 +3584,7 @@ mod tests {
             init_duration_ms: None,
             restore_duration_ms: None,
         };
-        p.handle_ondemand_report(&request_id, metrics, now);
+        p.handle_ondemand_report(&request_id, metrics, now, Status::Error);
 
         let ts = (now / 10) * 10;
         assert!(
@@ -3566,6 +3599,47 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "OOM must be emitted when max_memory_used_mb == memory_size_mb"
+        );
+    }
+
+    /// A successful invocation at the memory limit is not an OOM. A JVM heap can fill
+    /// the memory size and keep working.
+    #[tokio::test]
+    async fn test_handle_ondemand_report_skips_oom_on_memory_equality_for_success() {
+        let mut p = setup();
+        let request_id = String::from("req-eq-success");
+        p.context_buffer.start_context(&request_id, Span::default());
+
+        let now: i64 = std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("clock")
+            .as_secs()
+            .try_into()
+            .unwrap_or_default();
+
+        let metrics = OnDemandReportMetrics {
+            duration_ms: 100.0,
+            billed_duration_ms: 100,
+            memory_size_mb: 512,
+            max_memory_used_mb: 512,
+            init_duration_ms: None,
+            restore_duration_ms: None,
+        };
+        p.handle_ondemand_report(&request_id, metrics, now, Status::Success);
+
+        let ts = (now / 10) * 10;
+        assert!(
+            p.enhanced_metrics
+                .aggr_handle
+                .get_entry_by_id(
+                    crate::metrics::enhanced::constants::OUT_OF_MEMORY_METRIC.into(),
+                    None,
+                    ts
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "OOM must not be emitted for a successful invocation at the memory limit"
         );
     }
 
@@ -3702,6 +3776,210 @@ mod tests {
                 expected,
                 "compute_on_extension={compute_on_extension}, client_computed_stats={client_computed_stats}"
             );
+        }
+    }
+
+    /// An event that reaches the processor during one API Gateway request. The main loop handles
+    /// telemetry while it waits for its `/next` response, so `PlatformStart` and
+    /// `PlatformRuntimeDone` can arrive before the Invoke event, and the tracer's calls can arrive
+    /// before either.
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        /// The Invoke event from `/next`.
+        Invoke,
+        /// `platform.start`, 28 ms after API Gateway received the request.
+        PlatformStart,
+        /// The tracer's start-invocation call, with the API Gateway event.
+        TracerStart,
+        /// The tracer's end-invocation call.
+        TracerEnd,
+        /// `platform.runtimeDone`, after the function ran for 53 ms. The spans are sent here.
+        RuntimeDone,
+    }
+
+    /// Sends one API Gateway request's events to the processor in the given order, and returns
+    /// each span sent as "name start..end ms", in ms after API Gateway received the request.
+    /// Without `tracer_sends_request_id`, the tracer's calls are paired by order, as for older
+    /// tracers.
+    async fn replay(events: &[Event], tracer_sends_request_id: bool) -> Vec<String> {
+        #[cfg(not(feature = "fips"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[cfg(feature = "fips")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let config = Arc::new(config::Config {
+            apm_dd_url: "https://trace.agent.datadoghq.com".to_string(),
+            service: Some("test-service".to_string()),
+            ..config::Config::default()
+        });
+        let mut p = setup_with_config(Arc::clone(&config));
+        let tags_provider = Arc::new(provider::Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (trace_sender, mut trace_rx) = make_trace_sender_with_rx(Arc::clone(&config));
+
+        let request_ms: i64 = 1_800_000_000_000;
+        let request_id = String::from("req-A");
+        let header_request_id = tracer_sends_request_id.then(|| request_id.clone());
+        for event in events {
+            match event {
+                Event::Invoke => p.on_invoke_event(request_id.clone()),
+                Event::PlatformStart => p.on_platform_start(
+                    request_id.clone(),
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(request_ms + 28)
+                        .expect("valid timestamp"),
+                ),
+                Event::TracerStart => {
+                    let api_gateway_event =
+                        crate::lifecycle::invocation::triggers::test_utils::read_json_file(
+                            "api_gateway_rest_event.json",
+                        )
+                        .replace("1583349317135", &request_ms.to_string());
+                    p.on_universal_instrumentation_start(
+                        HashMap::new(),
+                        serde_json::from_str(&api_gateway_event).expect("valid json"),
+                        header_request_id.clone(),
+                    );
+                }
+                Event::TracerEnd => p.on_universal_instrumentation_end(
+                    HashMap::from([
+                        ("x-datadog-trace-id".to_string(), "1".to_string()),
+                        ("x-datadog-parent-id".to_string(), "0".to_string()),
+                        ("x-datadog-span-id".to_string(), "2".to_string()),
+                        ("x-datadog-sampling-priority".to_string(), "1".to_string()),
+                    ]),
+                    json!({"statusCode": 200}),
+                    header_request_id.clone(),
+                ),
+                Event::RuntimeDone => {
+                    p.on_platform_runtime_done(
+                        &request_id,
+                        RuntimeDoneMetrics {
+                            duration_ms: 53.0,
+                            produced_bytes: None,
+                        },
+                        Status::Success,
+                        None,
+                        Arc::clone(&tags_provider),
+                        Arc::clone(&trace_sender),
+                        request_ms / 1000,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let ms_after_request = |ns: i64| ns / 1_000_000 - request_ms;
+        let mut spans = Vec::new();
+        while let Ok(info) = trace_rx.try_recv() {
+            let send_data = info.builder.build();
+            let libdd_trace_utils::tracer_payload::TracerPayloadCollection::V07(payloads) =
+                send_data.get_payloads()
+            else {
+                panic!("expected V07 payload");
+            };
+            for s in payloads
+                .iter()
+                .flat_map(|p| &p.chunks)
+                .flat_map(|c| &c.spans)
+            {
+                spans.push(format!(
+                    "{} {}..{} ms",
+                    s.name,
+                    ms_after_request(s.start),
+                    ms_after_request(s.start + s.duration)
+                ));
+            }
+        }
+        spans.sort();
+        spans
+    }
+
+    #[tokio::test]
+    async fn test_span_times_are_the_same_in_every_event_order() {
+        use Event::*;
+        for events in [
+            [Invoke, PlatformStart, TracerStart, TracerEnd, RuntimeDone],
+            [PlatformStart, Invoke, TracerStart, TracerEnd, RuntimeDone],
+            [PlatformStart, TracerStart, TracerEnd, RuntimeDone, Invoke],
+            [TracerStart, PlatformStart, Invoke, TracerEnd, RuntimeDone],
+        ] {
+            for tracer_sends_request_id in [true, false] {
+                // Each span's start and end, in ms after API Gateway received the request. The
+                // Lambda span starts at `PlatformStart` and runs 53 ms; the API Gateway span ends
+                // with it.
+                assert_eq!(
+                    replay(&events, tracer_sends_request_id).await,
+                    ["aws.apigateway 0..81 ms", "aws.lambda 28..81 ms"],
+                    "{events:?}, tracer_sends_request_id: {tracer_sends_request_id}"
+                );
+            }
+        }
+    }
+
+    // Whichever of Invoke and `PlatformStart` comes second must not set up the invocation again,
+    // so the invocation is counted once.
+    #[tokio::test]
+    async fn test_invocation_counted_once_in_either_order() {
+        // Each processor gets `platform.initStart` first, so the cold start count isn't held back.
+        let mut invoke_first = setup();
+        invoke_first.on_platform_init_start(Utc::now(), None);
+        invoke_first.on_invoke_event("req-A".to_string());
+        invoke_first.on_platform_start("req-A".to_string(), Utc::now());
+        assert_eq!(invocations_counted(&invoke_first).await, 1);
+
+        let mut platform_start_first = setup();
+        platform_start_first.on_platform_init_start(Utc::now(), None);
+        platform_start_first.on_platform_start("req-A".to_string(), Utc::now());
+        platform_start_first.on_invoke_event("req-A".to_string());
+        assert_eq!(invocations_counted(&platform_start_first).await, 1);
+    }
+
+    /// The number of invocations counted in `aws.lambda.enhanced.invocations`.
+    async fn invocations_counted(p: &Processor) -> i64 {
+        p.enhanced_metrics
+            .aggr_handle
+            .flush()
+            .await
+            .unwrap()
+            .distributions
+            .iter()
+            .flat_map(|payload| &payload.sketches)
+            .filter(|sketch| {
+                &*sketch.metric == crate::metrics::enhanced::constants::INVOCATIONS_METRIC
+            })
+            .flat_map(|sketch| &sketch.dogsketches)
+            .map(|dogsketch| dogsketch.cnt)
+            .sum()
+    }
+
+    // Managed Instance mode has no Invoke event: `PlatformStart` sets up each invocation, and
+    // the first one takes over the empty context created by `platform.initStart`.
+    #[tokio::test]
+    async fn test_managed_instance_platform_start_sets_up_each_invocation() {
+        let mut p = setup_managed_instance();
+        p.on_platform_init_start(Utc::now(), None);
+        let start_1 = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_800_000_000_000)
+            .expect("valid timestamp");
+        let start_2 = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(1_800_000_000_005)
+            .expect("valid timestamp");
+        p.on_platform_start(String::from("req-1"), start_1);
+        p.on_platform_start(String::from("req-2"), start_2);
+
+        // req-1 took over the init context, req-2 got a new one, and each has its own start time.
+        assert_eq!(p.context_buffer.size(), 2);
+        assert!(p.context_buffer.get(&String::new()).is_none());
+        for (request_id, start_ns) in [
+            ("req-1", 1_800_000_000_000_000_000),
+            ("req-2", 1_800_000_000_005_000_000),
+        ] {
+            let context = p
+                .context_buffer
+                .get(&request_id.to_string())
+                .unwrap_or_else(|| panic!("no context for {request_id}"));
+            assert_eq!(context.invocation_span.start, start_ns, "{request_id}");
         }
     }
 }
