@@ -1205,23 +1205,28 @@ fn start_logs_agent(
     )
 }
 
-/// `DD_TAGS` keys whose value replaces the same key on incoming metrics. `service`, `env`
-/// and `version` are left alone, and excluded keys are skipped because the aggregator does
-/// not carry them.
-fn metric_override_tag_keys(
-    enabled: bool,
-    dd_tags: &hash_map::HashMap<String, String>,
-    excluded_keys: &[String],
-) -> Vec<Ustr> {
-    if !enabled {
-        return Vec::new();
+/// Keys for `DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS`. A `key:value` entry is a key, not
+/// a tag, so only the part before the `:` is kept, with a warning.
+fn custom_metrics_drop_tag_keys(entries: &[String]) -> Vec<String> {
+    let with_value: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.contains(':'))
+        .map(String::as_str)
+        .collect();
+    if !with_value.is_empty() {
+        warn!(
+            "DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS takes tag keys; using only the key of {with_value:?}"
+        );
     }
-    dd_tags
-        .keys()
-        .filter(|key| !matches!(key.as_str(), "service" | "env" | "version"))
-        .filter(|key| !excluded_keys.contains(key))
-        .map(|key| Ustr::from(key.as_str()))
-        .collect()
+    let keys: Vec<String> = entries
+        .iter()
+        .map(|e| e.split(':').next().unwrap_or_default().trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if !keys.is_empty() {
+        debug!("Dropping these tag keys from DogStatsD metrics: {keys:?}");
+    }
+    keys
 }
 
 async fn start_dogstatsd(
@@ -1257,18 +1262,11 @@ async fn start_dogstatsd(
             .collect::<Vec<_>>()
             .join(",")
     };
-    let override_tag_keys = metric_override_tag_keys(
-        config.ext.tags_override_metric_tags,
-        &config.tags,
-        &config.ext.custom_metrics_exclude_tags,
-    );
-    let (aggregator_service, aggregator_handle) =
-        MetricsAggregatorService::new_with_override_tag_keys(
-            SortedTags::parse(&enrichment_tags).unwrap_or(EMPTY_TAGS),
-            override_tag_keys,
-            CONTEXTS,
-        )
-        .expect("can't create metrics service");
+    let (aggregator_service, aggregator_handle) = MetricsAggregatorService::new(
+        SortedTags::parse(&enrichment_tags).unwrap_or(EMPTY_TAGS),
+        CONTEXTS,
+    )
+    .expect("can't create metrics service");
     debug!(
         "Metrics aggregator created in {:} microseconds",
         start_time.elapsed().as_micros().to_string()
@@ -1292,6 +1290,7 @@ async fn start_dogstatsd(
         host: EXTENSION_HOST.to_string(),
         port: DOGSTATSD_PORT,
         metric_namespace: config.statsd_metric_namespace.clone(),
+        drop_tag_keys: custom_metrics_drop_tag_keys(&config.ext.custom_metrics_drop_tags),
         so_rcvbuf: config.dogstatsd_so_rcvbuf,
         buffer_size: config.dogstatsd_buffer_size,
         queue_size: config.dogstatsd_queue_size,
@@ -1493,36 +1492,16 @@ mod flush_handles_tests {
 }
 
 #[cfg(test)]
-mod metric_override_tag_keys_tests {
-    use super::metric_override_tag_keys;
-    use std::collections::HashMap;
+mod custom_metrics_drop_tag_keys_tests {
+    use super::custom_metrics_drop_tag_keys;
 
     #[test]
-    fn picks_dd_tags_keys_to_override() {
-        let dd_tags = HashMap::from(
-            [
-                ("website_id", "abc"),
-                ("team", "a"),
-                ("service", "api"),
-                ("env", "prod"),
-                ("version", "1"),
-            ]
-            .map(|(k, v)| (k.to_string(), v.to_string())),
+    fn keeps_the_key_of_key_value_entries() {
+        let entries = ["website_id", "team:a", ":x"].map(String::from);
+        assert_eq!(
+            custom_metrics_drop_tag_keys(&entries),
+            vec!["website_id".to_string(), "team".to_string()]
         );
-        let cases: [(bool, &[&str], &[&str]); 3] = [
-            (false, &[], &[]),
-            (true, &[], &["team", "website_id"]),
-            (true, &["team"], &["website_id"]),
-        ];
-        for (enabled, excluded, expected) in cases {
-            let excluded: Vec<String> = excluded.iter().map(ToString::to_string).collect();
-            let mut keys: Vec<String> = metric_override_tag_keys(enabled, &dd_tags, &excluded)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            keys.sort();
-            assert_eq!(keys, expected, "enabled={enabled}, excluded={excluded:?}");
-        }
     }
 }
 
