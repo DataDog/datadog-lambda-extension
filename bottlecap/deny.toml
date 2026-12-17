@@ -9,7 +9,7 @@
 
 [graph]
 # The default and fips features are compile-time exclusive, but they resolve
-# together, so one graph covers the FIPS-only crates (aws-lc-rs,
+# together, so one graph covers the FIPS-only crates (aws-lc-fips-sys,
 # rustls-native-certs) as well as the test-mode binary.
 all-features = true
 # Only the targets the extension ships on. This drops windows-*, wasm and

@@ -52,11 +52,14 @@ hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hex = { version = "0.4", default-features = false, features = ["std"] }
 base64 = { version = "0.22", default-features = false }
-rustls = { version = "0.23.46", default-features = false }
+# 0.23.48 is the first release whose aws-lc-rs default key exchange list puts
+# X25519MLKEM768 first without the prefer-post-quantum feature.
+rustls = { version = "0.23.48", default-features = false }
 # Constrain the transitive FIPS crypto backend to NIST CMVP-certified
 # AWS-LC-FIPS 4.x (certificates #5595 dynamic, #5596 static; see
 # aws/aws-lc#3830). Matches datadog-fips; re-check CMVP coverage before
-# raising this bound. See deny.toml.
+# raising this bound. See deny.toml. The lockfile is shared, so this bound
+# also pins aws-lc-rs for the standard build's TLS provider.
 aws-lc-rs = { version = ">=1.18, <1.20", default-features = false, optional = true }
 # Transitive via rustls. Pinned to >=0.103.16 so cargo deny passes (RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104, RUSTSEC-2026-0382).
 rustls-webpki = { version = "0.103.16", default-features = false }
@@ -182,6 +185,11 @@ default = [
     # top via add_root_certificate in src/http.rs). FIPS builds keep native-roots
     # (see the `fips` feature) and are unaffected.
     "reqwest/rustls-tls-webpki-roots",
+    # aws-lc-rs is the TLS provider, installed by fips::prepare_client_provider.
+    # Its default key exchange list puts X25519MLKEM768 first. ring has no
+    # ML-KEM; it stays linked through reqwest, datadog-fips/default and
+    # libdd-common/https.
+    "rustls/aws_lc_rs",
     "datadog-fips/default",
     "datadog-agent-config/https",
     "libdd-common/https",
