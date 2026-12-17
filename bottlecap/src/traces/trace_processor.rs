@@ -334,11 +334,20 @@ impl TraceChunkProcessor for ChunkProcessor {
                     .insert("_dd.base_service".to_string(), base_service);
             }
 
-            // Function tags fill in keys the span does not set; they never replace a span's own
-            // value. Client spans use some of these keys for the called resource (`aws_account`,
-            // `region`, `functionname`), which must not become the function's own values.
+            // Function tags describe this function. A span that calls another resource uses some
+            // of the same keys for that resource (`aws_account`, `region`, `functionname`), so it
+            // keeps its own values. Every other span, including the invocation span, gets the
+            // function's values.
+            let calls_other_resource = matches!(
+                span.meta.get("span.kind").map(String::as_str),
+                Some("client" | "producer" | "consumer")
+            );
             for (k, v) in self.tags_provider.get_tags_map() {
-                span.meta.entry(k.clone()).or_insert_with(|| v.clone());
+                if calls_other_resource {
+                    span.meta.entry(k.clone()).or_insert_with(|| v.clone());
+                } else {
+                    span.meta.insert(k.clone(), v.clone());
+                }
             }
 
             // Stamp `_dd.compute_stats="1"` to tell the backend to compute trace stats ONLY
@@ -1058,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn test_function_tags_do_not_replace_span_tags() {
+    fn test_function_tags_do_not_replace_client_span_tags() {
         let config = create_test_config();
         let tags_provider = create_tags_provider(config.clone());
         let processor = ServerlessTraceProcessor {
@@ -1069,6 +1078,8 @@ mod tests {
         // A client span whose tags describe the called resource: a table in another account and
         // Region, or another function.
         let mut span = make_tracer_drop_span(1, 1.0, 0, None);
+        span.meta
+            .insert("span.kind".to_string(), "client".to_string());
         span.meta
             .insert("aws_account".to_string(), "210987654321".to_string());
         span.meta
@@ -1100,6 +1111,44 @@ mod tests {
         );
         assert_eq!(span.meta["env"], "test-env");
         assert_eq!(span.meta["test"], "tag");
+    }
+
+    #[test]
+    fn test_function_tags_replace_invocation_span_tags() {
+        let config = create_test_config();
+        let tags_provider = create_tags_provider(config.clone());
+        let processor = ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: default_error_sampler(),
+            error_rare_sample_tracer_drop: false,
+        };
+        // Tracers set a lowercased `functionname` on the invocation span. The function's own
+        // name must win, so every invocation span carries the same value.
+        let mut span = make_tracer_drop_span(1, 1.0, 0, None);
+        span.name = "aws.lambda".to_string();
+        span.meta
+            .insert("span.kind".to_string(), "server".to_string());
+        span.meta.insert(
+            "functionname".to_string(),
+            "lowercased-function".to_string(),
+        );
+
+        let (payload_info, _) = processor.process_traces(
+            config,
+            tags_provider,
+            create_test_header_tags(),
+            vec![vec![span]],
+            0,
+            None,
+        );
+        let send_data = payload_info.expect("expected Some payload").builder.build();
+        let span = trace_spans(send_data.get_payloads())
+            .next()
+            .expect("expected a span");
+
+        assert_eq!(span.meta["functionname"], "my-function");
+        assert_eq!(span.meta["region"], "us-west-2");
+        assert_eq!(span.meta["aws_account"], "123456789012");
     }
 
     #[test]
