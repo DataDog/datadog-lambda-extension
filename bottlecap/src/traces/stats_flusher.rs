@@ -83,14 +83,15 @@ impl StatsFlusher {
             return None;
         };
 
-        let api_key_clone = api_key.clone();
         let endpoint = self
             .endpoint
             .get_or_init({
                 move || async move {
                     Endpoint {
                         url: stats_url.clone(),
-                        api_key: Some(api_key_clone.into()),
+                        // The API key is passed on each send because
+                        // `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
+                        api_key: None,
                         timeout_ms: self.config.flush_timeout * S_TO_MS,
                         test_token: None,
                         use_system_resolver: false,

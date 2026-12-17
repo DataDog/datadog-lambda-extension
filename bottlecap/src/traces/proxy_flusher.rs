@@ -1,8 +1,8 @@
 use dogstatsd::api_key::ApiKeyFactory;
-use reqwest::header::HeaderMap;
+use reqwest::header::HeaderValue;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{error::Error, sync::Arc};
 use thiserror::Error as ThisError;
-use tokio::sync::OnceCell;
 use tokio::{sync::Mutex, task::JoinSet};
 
 use tracing::{debug, error, info};
@@ -19,7 +19,6 @@ use crate::{
 #[derive(ThisError, Debug)]
 #[error("{message}")]
 pub struct FailedProxyRequestError {
-    pub request: reqwest::RequestBuilder,
     pub message: String,
 }
 
@@ -27,9 +26,9 @@ pub struct Flusher {
     client: reqwest::Client,
     aggregator: Arc<Mutex<Aggregator>>,
     config: Arc<config::Config>,
-    tags_provider: Arc<provider::Provider>,
     api_key_factory: Arc<ApiKeyFactory>,
-    headers: OnceCell<HeaderMap>,
+    additional_tags_header: Option<HeaderValue>,
+    invalid_api_key_logged: AtomicBool,
 }
 
 impl Flusher {
@@ -40,106 +39,90 @@ impl Flusher {
         config: Arc<config::Config>,
         client: reqwest::Client,
     ) -> Self {
+        let additional_tags_header = HeaderValue::from_str(&format!(
+            "_dd.origin:lambda;functionname:{}",
+            tags_provider
+                .get_canonical_resource_name()
+                .unwrap_or_default()
+        ))
+        .inspect_err(|_| error!("PROXY_FLUSHER | The function name is not a valid header value"))
+        .ok();
         Flusher {
             client,
             aggregator,
             config,
-            tags_provider,
             api_key_factory,
-            headers: OnceCell::new(),
+            additional_tags_header,
+            invalid_api_key_logged: AtomicBool::new(false),
         }
-    }
-
-    async fn get_headers(&self, api_key: &str) -> &HeaderMap {
-        self.headers
-            .get_or_init(move || async move {
-                let mut headers = HeaderMap::new();
-                match api_key.parse() {
-                    Ok(value) => {
-                        headers.insert("DD-API-KEY", value);
-                    }
-                    Err(e) => {
-                        error!(
-                            "PROXY_FLUSHER | API key is not a valid header value, omitting it: {e}"
-                        );
-                    }
-                }
-                let additional_tags = format!(
-                    "_dd.origin:lambda;functionname:{}",
-                    self.tags_provider
-                        .get_canonical_resource_name()
-                        .unwrap_or_default()
-                );
-                headers.insert(
-                    DD_ADDITIONAL_TAGS_HEADER,
-                    additional_tags
-                        .parse()
-                        .expect("Failed to parse additional tags header"),
-                );
-                headers
-            })
-            .await
     }
 
     pub async fn flush(
         &self,
-        retry_requests: Option<Vec<reqwest::RequestBuilder>>,
-    ) -> Option<Vec<reqwest::RequestBuilder>> {
+        retry_requests: Option<Vec<ProxyRequest>>,
+    ) -> Option<Vec<ProxyRequest>> {
+        // If there are any requests to retry, start with those
+        let requests = match retry_requests {
+            Some(retries) if !retries.is_empty() => {
+                debug!("PROXY_FLUSHER | Retrying {} failed requests", retries.len());
+                retries
+            }
+            _ => self.aggregator.lock().await.get_batch(),
+        };
+
         let Some(api_key) = self.api_key_factory.get_api_key().await else {
-            error!(
-                "PROXY_FLUSHER | Failed to resolve API key, dropping aggregated data and skipping flush."
-            );
-            {
-                let mut aggregator = self.aggregator.lock().await;
-                aggregator.clear();
+            error!("PROXY_FLUSHER | Failed to resolve API key, skipping flush and retrying later.");
+            return (!requests.is_empty()).then_some(requests);
+        };
+        let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
+            if !self.invalid_api_key_logged.swap(true, Ordering::Relaxed) {
+                error!(
+                    "PROXY_FLUSHER | The API key is not a valid header value, dropping data and skipping flush."
+                );
             }
             return None;
         };
+        api_key_header.set_sensitive(true);
 
+        // Failed requests are returned unbuilt so a retry gets the API key current at that time.
         let mut join_set = JoinSet::new();
-        let mut requests = Vec::<reqwest::RequestBuilder>::new();
-
-        // If there are any requests to retry, start with those
-        if retry_requests.as_ref().is_some_and(|r| !r.is_empty()) {
-            let retries = retry_requests.unwrap_or_default();
-            debug!("PROXY_FLUSHER | Retrying {} failed requests", retries.len());
-            requests = retries;
-        } else {
-            let mut aggregator = self.aggregator.lock().await;
-            for pr in aggregator.get_batch() {
-                requests.push(self.create_request(pr, api_key.as_str()).await);
-            }
-        }
-
         for request in requests {
-            join_set.spawn(async move { Self::send(request).await });
+            let request_builder = self.create_request(&request, &api_key_header);
+            join_set.spawn(async move {
+                match Self::send(request_builder).await {
+                    Err(e) if e.is::<FailedProxyRequestError>() => Some(request),
+                    _ => None,
+                }
+            });
         }
 
-        let send_results = join_set.join_all().await;
-
-        Self::get_failed_requests(send_results)
+        let failed_requests: Vec<ProxyRequest> =
+            join_set.join_all().await.into_iter().flatten().collect();
+        (!failed_requests.is_empty()).then_some(failed_requests)
     }
 
-    async fn create_request(
+    fn create_request(
         &self,
-        request: ProxyRequest,
-        api_key: &str,
+        request: &ProxyRequest,
+        api_key: &HeaderValue,
     ) -> reqwest::RequestBuilder {
         let mut headers = request.headers.clone();
 
         // Remove headers that are not needed for the proxy request
         headers.remove("host");
         headers.remove("content-length");
-        // Only the extension's own key goes out, even when it is invalid and omitted.
-        headers.remove("dd-api-key");
 
-        headers.extend(self.get_headers(api_key).await.clone());
+        if let Some(additional_tags) = &self.additional_tags_header {
+            headers.insert(DD_ADDITIONAL_TAGS_HEADER, additional_tags.clone());
+        }
+        // The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
+        headers.insert("DD-API-KEY", api_key.clone());
 
         self.client
             .post(&request.target_url)
             .headers(headers)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))
-            .body(request.body)
+            .body(request.body.clone())
     }
 
     async fn send(request: reqwest::RequestBuilder) -> Result<(), Box<dyn Error + Send>> {
@@ -175,7 +158,6 @@ impl Flusher {
                             "PROXY_FLUSHER | Request failed with status {status} to {url}: {body_string} after {attempts} attempts"
                         );
                         return Err(Box::new(FailedProxyRequestError {
-                            request,
                             message: format!("Request failed with status {status}: {body_string}"),
                         }));
                     }
@@ -192,7 +174,6 @@ impl Flusher {
                         );
 
                         return Err(Box::new(FailedProxyRequestError {
-                            request,
                             message: e.to_string(),
                         }));
                     }
@@ -200,37 +181,13 @@ impl Flusher {
             }
         }
     }
-
-    /// Given a vector of results from the `send` method, return a vector of failed requests
-    /// if there are any.
-    ///
-    /// Failed requests should be retried later.
-    fn get_failed_requests(
-        results: Vec<Result<(), Box<dyn Error + Send>>>,
-    ) -> Option<Vec<reqwest::RequestBuilder>> {
-        let mut failed_requests: Vec<reqwest::RequestBuilder> = Vec::new();
-        for result in results {
-            // There is no cleaner way to do this, so it's deeply nested.
-            if let Err(e) = result
-                && let Some(fpre) = e.downcast_ref::<FailedProxyRequestError>()
-                && let Some(request) = fpre.request.try_clone()
-            {
-                failed_requests.push(request);
-            }
-        }
-
-        if failed_requests.is_empty() {
-            return None;
-        }
-
-        Some(failed_requests)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use dogstatsd::api_key::ApiKeyFactory;
     use tokio::sync::Mutex;
@@ -240,39 +197,45 @@ mod tests {
     use crate::traces::proxy_aggregator::{Aggregator, ProxyRequest};
     use crate::traces::proxy_flusher::Flusher;
 
-    #[tokio::test]
-    async fn get_headers_omits_invalid_api_key() {
+    fn flusher(api_key: &str) -> Flusher {
         let config = Arc::new(Config::default());
         let tags_provider = Arc::new(Provider::new(
             Arc::clone(&config),
             "lambda".to_string(),
             &HashMap::new(),
         ));
-        let flusher = Flusher::new(
-            Arc::new(ApiKeyFactory::new("unused")),
+        Flusher::new(
+            Arc::new(ApiKeyFactory::new(api_key)),
             Arc::new(Mutex::new(Aggregator::default())),
             tags_provider,
             config,
             reqwest::Client::new(),
-        );
-        let headers = flusher.get_headers("api-key\r\n").await;
-        assert!(headers.get("DD-API-KEY").is_none());
+        )
+    }
 
-        // A key the caller sent is not forwarded in its place.
+    #[test]
+    fn create_request_replaces_caller_api_key() {
         let mut caller_headers = reqwest::header::HeaderMap::new();
         caller_headers.insert("DD-API-KEY", "caller-key".parse().expect("header"));
-        let request = flusher
+        let request = flusher("unused")
             .create_request(
-                ProxyRequest {
+                &ProxyRequest {
                     headers: caller_headers,
                     body: bytes::Bytes::new(),
                     target_url: "https://intake.example.com/v1".to_string(),
                 },
-                "api-key\r\n",
+                &"extension-key".parse().expect("header"),
             )
-            .await
             .build()
             .expect("request");
-        assert!(request.headers().get("DD-API-KEY").is_none());
+        let keys: Vec<_> = request.headers().get_all("DD-API-KEY").iter().collect();
+        assert_eq!(keys, ["extension-key"]);
+    }
+
+    #[tokio::test]
+    async fn flush_skips_invalid_api_key_and_logs_once() {
+        let flusher = flusher("api-key\r\n");
+        assert!(flusher.flush(None).await.is_none());
+        assert!(flusher.invalid_api_key_logged.load(Ordering::Relaxed));
     }
 }
