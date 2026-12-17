@@ -50,6 +50,18 @@ The `serverless-components` repo (https://github.com/DataDog/serverless-componen
 - When making a change on a PR, update the PR title and summary if necessary.
 - When reviewing a PR, make sure the PR summary accurately describes the code changes.
 
+## Fixing RustSec Advisories
+
+Most advisory fixes only change `bottlecap/Cargo.lock`. Run these from `bottlecap/`:
+
+1. `cargo deny check advisories` lists the vulnerable crates. It reads the ignore list in `deny.toml`; do not add or remove ignores to make the check pass.
+2. For each vulnerable crate, run `cargo update -p <crate>@<vulnerable-version>`.
+3. Do not raise the version caps in `Cargo.toml`. The caps on `rustls` and `aws-lc-rs` keep the FIPS build on a certified AWS-LC module, and the cap on `rustls-native-certs` avoids a cold-start regression.
+4. Run `cargo deny check advisories` again, then `dd-rust-license-tool write` to update `LICENSE-3rdparty.csv`, then build and test.
+5. Fix all advisories in one PR and list each RUSTSEC id in it.
+
+If a fix needs a `Cargo.toml` change, a new `serverless-components` revision, or has no patched release, do not work around it. Say so in the PR or report it to the engineer.
+
 ## Architecture
 
 ### Two Execution Modes
