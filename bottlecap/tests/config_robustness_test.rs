@@ -23,6 +23,7 @@ use harness::prelude::*;
 
 const INVOKE_DEADLINE: Duration = secs(10);
 const SKETCHES_PATH: &str = "/api/beta/sketches";
+const TRACES_PATH: &str = "/api/v0.2/traces";
 
 /// Run one invocation with `extra` in the env and report whether its
 /// invocation metric reached the intake with `DD_API_KEY` by the invoke
@@ -269,4 +270,65 @@ async fn continuously_zero_runs_and_flushes_managed_instance() {
         s.intake.summary(),
         bc.log_tail(40)
     );
+}
+
+/// Run one invocation with `extra` in the env, post a trace to the trace agent, and check
+/// that the trace reaches the trace intake with `DD_API_KEY`, then shut down cleanly.
+async fn trace_reaches_intake_with(extra: &[(&str, &str)]) {
+    const TRACE_ID: u64 = 7;
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().envs(extra.iter().copied()).spawn();
+    let deadline = s
+        .invoke("req-1", INVOKE_DEADLINE, 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    let status = post_trace(msgpack_trace(TRACE_ID, 0), STARTUP_BUDGET).await;
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    let released = s.api.wait_for_next_calls(2, deadline).await;
+    let sent = s
+        .intake
+        .wait_for(
+            1,
+            |r| {
+                r.path.contains(TRACES_PATH)
+                    && r.api_key() == Some(TEST_API_KEY)
+                    && r.trace_ids().is_ok_and(|ids| ids.contains(&TRACE_ID))
+            },
+            deadline,
+        )
+        .await;
+    s.shutdown_cleanly(&mut bc).await;
+    assert_eq!(
+        status,
+        Ok(200),
+        "the trace agent did not accept the trace. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        released,
+        "no /next after the invocation. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        sent,
+        "the trace never reached the intake with DD_API_KEY. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+}
+
+/// A proxy URL that does not parse is dropped with one error. The intake URLs here are
+/// plain HTTP, which an HTTPS proxy does not carry, so delivery still works.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn malformed_proxy_https_keeps_serving() {
+    trace_reaches_intake_with(&[("DD_PROXY_HTTPS", "http://bad proxy")]).await;
+}
+
+/// A TLS cert file that cannot be read is dropped with one error.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn unreadable_tls_cert_file_keeps_serving() {
+    trace_reaches_intake_with(&[("DD_TLS_CERT_FILE", "/nonexistent/datadog-ca.pem")]).await;
 }
