@@ -13,6 +13,10 @@ stages:
   - prepare
   - generate
   - run
+  - benchmarks
+
+include:
+  - local: .gitlab/benchmarks.yml
 
 ci image:
   stage: prepare
