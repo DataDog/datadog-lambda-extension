@@ -793,7 +793,7 @@ pub struct EnhancedMetricData {
     pub cpu_offset: Option<CPUData>,
     pub uptime_offset: Option<f64>,
     /// When the offsets were taken, which is when the invocation's metric window opened.
-    pub started_at: Instant,
+    pub start_time: Instant,
 }
 
 // Equality compares the `/proc` snapshots, not when they were taken.

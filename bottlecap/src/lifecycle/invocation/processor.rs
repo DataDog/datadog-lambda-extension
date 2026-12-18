@@ -293,7 +293,7 @@ impl Processor {
                 network_offset,
                 cpu_offset,
                 uptime_offset,
-                started_at: Instant::now(),
+                start_time: Instant::now(),
             });
             self.context_buffer
                 .add_enhanced_metric_data(&request_id, enhanced_metric_offsets);
@@ -686,7 +686,7 @@ impl Processor {
         let Some(window) = &context.enhanced_metric_data else {
             return false;
         };
-        let open_for = window.started_at.elapsed();
+        let open_for = window.start_time.elapsed();
         if !metric_window_is_late(open_for, runtime_duration_ms) {
             return false;
         }
@@ -4012,8 +4012,8 @@ mod tests {
                 .get_mut(&request_id)
                 .and_then(|context| context.enhanced_metric_data.as_mut())
                 .expect("PlatformStart opened the metric window");
-            window.started_at = window
-                .started_at
+            window.start_time = window
+                .start_time
                 .checked_sub(opened_before)
                 .expect("valid instant");
             // A usage peak sampled while the window was open
