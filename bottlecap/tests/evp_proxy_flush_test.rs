@@ -73,7 +73,8 @@ async fn flag_event_batch_is_flushed_with_api_key_and_origin_headers() {
     let failed = flusher.flush(None).await;
     assert!(
         failed.is_none(),
-        "flush failed: {failed:?}. {}",
+        "flush failed for {:?} requests. {}",
+        failed.as_ref().map(Vec::len),
         intake.summary()
     );
 

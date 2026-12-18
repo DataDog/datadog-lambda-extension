@@ -1,10 +1,11 @@
 use crate::FLUSH_RETRY_COUNT;
 use crate::config;
 use crate::logs::aggregator_service::AggregatorHandle;
+use bytes::Bytes;
 use dogstatsd::api_key::ApiKeyFactory;
 use futures::future::join_all;
 use hyper::StatusCode;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use std::error::Error;
 use std::time::Instant;
 use std::{io::Write, sync::Arc};
@@ -16,8 +17,17 @@ use zstd::stream::write::Encoder;
 #[derive(ThisError, Debug)]
 #[error("{message}")]
 pub struct FailedRequestError {
-    pub request: reqwest::RequestBuilder,
     pub message: String,
+}
+
+/// A logs batch that failed to send. It is kept unbuilt so the retry gets the API key current
+/// at that time.
+#[derive(Debug)]
+pub struct LogsRetryBatch {
+    /// Index of the flusher in the logs flushers vector.
+    pub flusher_id: usize,
+    /// The (compressed) batch that failed to send.
+    pub body: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -46,11 +56,24 @@ impl Flusher {
         }
     }
 
-    pub async fn flush(&self, batches: Option<Arc<Vec<Vec<u8>>>>) -> Vec<reqwest::RequestBuilder> {
+    /// Returns the batches that failed to send and should be retried.
+    pub async fn flush(&self, batches: Option<Arc<Vec<Bytes>>>) -> Vec<Bytes> {
         let Some(api_key) = self.api_key_factory.get_api_key().await else {
-            error!("LOGS | Skipping flushing: Failed to resolve API key");
+            error!("LOGS | Skipping flushing: Failed to resolve API key, will retry later");
+            return batches
+                .map(|b| {
+                    b.iter()
+                        .filter(|batch| !batch.is_empty())
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+        };
+        let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
+            error!("LOGS | Skipping flushing: The API key is not a valid header value");
             return vec![];
         };
+        api_key_header.set_sensitive(true);
 
         let mut set = JoinSet::new();
 
@@ -59,46 +82,40 @@ impl Flusher {
                 if batch.is_empty() {
                     continue;
                 }
-                let req = self.create_request(batch.clone(), api_key.as_str()).await;
-                set.spawn(async move { Self::send(req).await });
+                let req = self.create_request(batch.clone(), &api_key_header).await;
+                let batch = batch.clone();
+                set.spawn(async move { (Self::send(req).await, batch) });
             }
         }
 
-        let mut failed_requests = Vec::new();
-        // `JoinSet::join_all` returns `Vec<T>` directly (not `Vec<Result<T, JoinError>>`),
-        // so each `result` is the `Result<(), Box<dyn Error + Send>>` returned by `send`.
-        // A non-`FailedRequestError` here means the task completed but reported an error
-        // it doesn't want redriven (e.g. could-not-clone); a `FailedRequestError` is a
-        // bounded retry exhaustion and the request must be re-queued for the next cycle.
-        for result in set.join_all().await {
+        let mut failed_batches = Vec::new();
+        // A `FailedRequestError` is a bounded retry exhaustion and the batch must be re-queued
+        // for the next cycle. Any other error is one that retrying won't fix.
+        for (result, batch) in set.join_all().await {
             if let Err(e) = result {
-                if let Some(failed_req_err) = e.downcast_ref::<FailedRequestError>() {
-                    failed_requests.push(
-                        failed_req_err
-                            .request
-                            .try_clone()
-                            .expect("should be able to clone request"),
-                    );
+                if e.is::<FailedRequestError>() {
+                    failed_batches.push(batch);
                     debug!("LOGS | Failed to send request after retries, will retry later");
                 } else {
                     debug!("LOGS | Failed to send request: {}", e);
                 }
             }
         }
-        failed_requests
+        failed_batches
     }
 
-    async fn create_request(&self, data: Vec<u8>, api_key: &str) -> reqwest::RequestBuilder {
+    async fn create_request(&self, data: Bytes, api_key: &HeaderValue) -> reqwest::RequestBuilder {
         let url = if self.config.observability_pipelines_worker_logs_enabled {
             self.endpoint.clone()
         } else {
             format!("{}/api/v2/logs", self.endpoint)
         };
-        let headers = self.get_headers(api_key).await;
+        let mut headers = self.get_headers().await.clone();
+        headers.insert("DD-API-KEY", api_key.clone());
         self.client
             .post(&url)
             .timeout(std::time::Duration::from_secs(self.config.flush_timeout))
-            .headers(headers.clone())
+            .headers(headers)
             .body(data)
     }
 
@@ -141,7 +158,6 @@ impl Flusher {
                             attempts,
                         );
                         return Err(Box::new(FailedRequestError {
-                            request: req,
                             message: format!(
                                 "LOGS | Failed after {attempts} attempts: status {status}"
                             ),
@@ -150,8 +166,8 @@ impl Flusher {
                 }
                 Err(e) => {
                     if attempts >= FLUSH_RETRY_COUNT {
-                        // After 3 failed attempts, return the original request for later retry
-                        // Create a custom error that can be downcast to get the RequestBuilder
+                        // After 3 failed attempts, return an error that marks the batch for
+                        // later retry
                         error!(
                             "LOGS | Failed to send request after {} ms and {} attempts: {:?}",
                             elapsed.as_millis(),
@@ -159,7 +175,6 @@ impl Flusher {
                             e
                         );
                         return Err(Box::new(FailedRequestError {
-                            request: req,
                             message: format!("LOGS | Failed after {attempts} attempts: {e}"),
                         }));
                     }
@@ -168,14 +183,11 @@ impl Flusher {
         }
     }
 
-    async fn get_headers(&self, api_key: &str) -> &HeaderMap {
+    /// The API key is not cached because `DD_API_KEY_SECRET_RELOAD_INTERVAL` can change it.
+    async fn get_headers(&self) -> &HeaderMap {
         self.headers
             .get_or_init(move || async move {
                 let mut headers = HeaderMap::new();
-                headers.insert(
-                    "DD-API-KEY",
-                    api_key.parse().expect("failed to parse header"),
-                );
                 if !self.config.observability_pipelines_worker_logs_enabled {
                     headers.insert(
                         "DD-PROTOCOL",
@@ -255,52 +267,55 @@ impl LogsFlusher {
         }
     }
 
-    pub async fn flush(
-        &self,
-        retry_request: Option<reqwest::RequestBuilder>,
-    ) -> Vec<reqwest::RequestBuilder> {
-        let mut failed_requests = Vec::new();
+    pub async fn flush(&self, retry_batch: Option<LogsRetryBatch>) -> Vec<LogsRetryBatch> {
+        // If retry_batch is provided, only resend that batch through the flusher it came from
+        if let Some(retry) = retry_batch {
+            let Some(flusher) = self.flushers.get(retry.flusher_id) else {
+                return Vec::new();
+            };
+            return flusher
+                .flush(Some(Arc::new(vec![retry.body])))
+                .await
+                .into_iter()
+                .map(|body| LogsRetryBatch {
+                    flusher_id: retry.flusher_id,
+                    body,
+                })
+                .collect();
+        }
 
-        // If retry_request is provided, only process that request
-        if let Some(req) = retry_request {
-            if let Some(req_clone) = req.try_clone()
-                && let Err(e) = Flusher::send(req_clone).await
-                && let Some(failed_req_err) = e.downcast_ref::<FailedRequestError>()
-            {
-                failed_requests.push(
-                    failed_req_err
-                        .request
-                        .try_clone()
-                        .expect("should be able to clone request"),
-                );
+        let logs_batches = Arc::new({
+            match self.aggregator_handle.get_batches().await {
+                Ok(batches) => batches
+                    .into_iter()
+                    .map(|batch| Bytes::from(self.compress(batch)))
+                    .collect(),
+                Err(e) => {
+                    debug!("Failed to flush from aggregator: {}", e);
+                    Vec::new()
+                }
             }
-        } else {
-            let logs_batches = Arc::new({
-                match self.aggregator_handle.get_batches().await {
-                    Ok(batches) => batches
+        });
+
+        // Send batches to each flusher
+        let futures = self
+            .flushers
+            .iter()
+            .enumerate()
+            .map(|(flusher_id, flusher)| {
+                let batches = Arc::clone(&logs_batches);
+                let flusher = flusher.clone();
+                async move {
+                    flusher
+                        .flush(Some(batches))
+                        .await
                         .into_iter()
-                        .map(|batch| self.compress(batch))
-                        .collect(),
-                    Err(e) => {
-                        debug!("Failed to flush from aggregator: {}", e);
-                        Vec::new()
-                    }
+                        .map(|body| LogsRetryBatch { flusher_id, body })
+                        .collect::<Vec<_>>()
                 }
             });
 
-            // Send batches to each flusher
-            let futures = self.flushers.iter().map(|flusher| {
-                let batches = Arc::clone(&logs_batches);
-                let flusher = flusher.clone();
-                async move { flusher.flush(Some(batches)).await }
-            });
-
-            let results = join_all(futures).await;
-            for failed in results {
-                failed_requests.extend(failed);
-            }
-        }
-        failed_requests
+        join_all(futures).await.into_iter().flatten().collect()
     }
 
     fn compress(&self, data: Vec<u8>) -> Vec<u8> {
@@ -506,19 +521,13 @@ mod tests {
         );
     }
 
-    /// Gap #1: after retry exhaustion, the returned error must carry a
-    /// re-issuable request so `Flusher::flush` can re-queue it for the next
-    /// flush cycle. A refactor that loses or corrupts the request would
-    /// silently turn a transient failure into permanent data loss.
-    ///
-    /// The mock matches on the body too, so any corruption of the stashed
-    /// request's payload would cause the re-issue to miss the mock and fail
-    /// the status assertion below.
+    /// Gap #1: after retry exhaustion, the error must be a `FailedRequestError`
+    /// so `Flusher::flush` re-queues the batch for the next flush cycle.
     #[tokio::test]
-    async fn failed_request_error_carries_replayable_request() {
+    async fn send_returns_failed_request_error_after_retry_exhaustion() {
         let server = MockServer::start();
-        let mock = server.mock(|when, then| {
-            when.method(POST).path("/api/v2/logs").body_contains("test");
+        server.mock(|when, then| {
+            when.method(POST).path("/api/v2/logs");
             then.status(500);
         });
 
@@ -530,31 +539,10 @@ mod tests {
         .expect("send must terminate")
         .expect_err("expected Err after retry exhaustion");
 
-        let failed = err
-            .downcast_ref::<FailedRequestError>()
-            .expect("error must be downcastable to FailedRequestError so flush() can re-queue it");
-
-        let cloned = failed
-            .request
-            .try_clone()
-            .expect("FailedRequestError.request must be cloneable for redrive");
-
-        // Re-issue the stashed request and confirm it actually reaches the
-        // server — proves the request is intact (URL, method, body), not a
-        // corrupted shell. If the body were lost, the body_contains matcher
-        // would miss and the response status would be 404 (httpmock default).
-        let response = cloned
-            .send()
-            .await
-            .expect("re-issued request should be sendable");
-        assert_eq!(
-            response.status().as_u16(),
-            500,
-            "re-issued request must hit the same mock — proves URL, method, and body are intact"
+        assert!(
+            err.is::<FailedRequestError>(),
+            "error must be a FailedRequestError so flush() can re-queue the batch"
         );
-
-        // FLUSH_RETRY_COUNT attempts during send + 1 from the re-issue above.
-        mock.assert_hits(FLUSH_RETRY_COUNT + 1);
     }
 
     /// Codex P1 (PR #1220): verifies that `Flusher::flush` actually re-queues
@@ -583,16 +571,16 @@ mod tests {
             reqwest::Client::new(),
         );
 
-        let batches = Some(Arc::new(vec![b"test-batch".to_vec()]));
+        let batches = Some(Arc::new(vec![Bytes::from_static(b"test-batch")]));
 
         let failed = tokio::time::timeout(Duration::from_secs(5), flusher.flush(batches))
             .await
             .expect("flush must terminate within bounded retries");
 
         assert_eq!(
-            failed.len(),
-            1,
-            "after retry exhaustion, the failed request must be returned for redrive on the next flush cycle"
+            failed,
+            vec![Bytes::from_static(b"test-batch")],
+            "after retry exhaustion, the failed batch must be returned intact for redrive on the next flush cycle"
         );
         mock.assert_hits(FLUSH_RETRY_COUNT);
     }
