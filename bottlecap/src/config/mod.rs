@@ -114,6 +114,9 @@ pub struct LambdaConfig {
     pub api_security_enabled: bool,
     pub api_security_sample_delay: Duration,
     pub custom_metrics_exclude_tags: Vec<String>,
+    /// Tag keys dropped from incoming `DogStatsD` metrics before aggregation, so the
+    /// extension's tags are the only value for those keys.
+    pub custom_metrics_drop_tags: Vec<String>,
 
     /// When true, inferred (synthetic) event-source spans report the function's
     /// base service (`DD_SERVICE`) instead of the AWS resource/instance
@@ -191,6 +194,7 @@ impl Default for LambdaConfig {
             api_security_enabled: true,
             api_security_sample_delay: Duration::from_secs(30),
             custom_metrics_exclude_tags: Vec::new(),
+            custom_metrics_drop_tags: Vec::new(),
             trace_remove_integration_service_names_enabled: false,
             lambda_durable_function_log_buffer_size: 5,
             dsm_consume_enabled: false,
@@ -313,6 +317,11 @@ pub struct LambdaConfigSource {
     #[serde(deserialize_with = "deser_csv")]
     pub lambda_customer_metrics_exclude_tags: Vec<String>,
 
+    /// `DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS` — comma-separated list of tag keys to
+    /// drop from incoming `DogStatsD` metrics. Merges into `custom_metrics_drop_tags`.
+    #[serde(deserialize_with = "deser_csv")]
+    pub lambda_custom_metrics_drop_tags: Vec<String>,
+
     /// `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED` — when true, inferred
     /// (synthetic) event-source spans use `DD_SERVICE` rather than the AWS
     /// resource/instance name. Defaults to `false`.
@@ -422,6 +431,10 @@ impl DatadogConfigExtension for LambdaConfig {
         if !source.lambda_customer_metrics_exclude_tags.is_empty() {
             self.custom_metrics_exclude_tags
                 .clone_from(&source.lambda_customer_metrics_exclude_tags);
+        }
+        if !source.lambda_custom_metrics_drop_tags.is_empty() {
+            self.custom_metrics_drop_tags
+                .clone_from(&source.lambda_custom_metrics_drop_tags);
         }
 
         // trace_stats_additional_tags (source) → additional_metric_tags (config), and likewise
@@ -1462,6 +1475,39 @@ mod lambda_config_tests {
     fn custom_metrics_exclude_tags_defaults_to_empty() {
         let config = load(|_| Ok(()));
         assert!(config.ext.custom_metrics_exclude_tags.is_empty());
+    }
+
+    #[test]
+    fn custom_metrics_drop_tags_from_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS", "website_id, team");
+            Ok(())
+        });
+        assert_eq!(
+            config.ext.custom_metrics_drop_tags,
+            vec!["website_id".to_string(), "team".to_string()]
+        );
+    }
+
+    #[test]
+    fn custom_metrics_drop_tags_from_yaml() {
+        let config = load(|jail| {
+            jail.create_file(
+                "datadog.yaml",
+                "lambda_custom_metrics_drop_tags: \"website_id,team\"\n",
+            )?;
+            Ok(())
+        });
+        assert_eq!(
+            config.ext.custom_metrics_drop_tags,
+            vec!["website_id".to_string(), "team".to_string()]
+        );
+    }
+
+    #[test]
+    fn custom_metrics_drop_tags_defaults_to_empty() {
+        let config = load(|_| Ok(()));
+        assert!(config.ext.custom_metrics_drop_tags.is_empty());
     }
 
     // ---- precedence: env wins over yaml for the same field ----
