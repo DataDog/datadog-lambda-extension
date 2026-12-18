@@ -27,23 +27,38 @@ const TRACER_BLOCKED_VALUE: &str = "tracer_blocked_value";
 /// TODO: The source of truth is the Go agent's `KindsComputed`; this list is hand-copied here
 /// and in other Rust repos. Refactor so they stay in sync with the Go agent instead of each
 /// keeping its own copy.
-const STATS_ELIGIBLE_SPAN_KINDS: &[&str] = &["client", "consumer", "producer", "server"];
+pub(crate) const STATS_ELIGIBLE_SPAN_KINDS: &[&str] = &["client", "consumer", "producer", "server"];
 
 /// Default peer tag keys for stats aggregation, matching the Go agent's `basePeerTags`
-/// derived from pkg/trace/semantics/mappings.json via the 16 peer tag concepts.
+/// derived from pkg/trace/semantics/mappings.json via its peer tag concepts, sorted.
 /// Reference: `datadog-agent/pkg/trace/config/peer_tags.go` (`peerTagConcepts` + `basePeerTags`)
 ///
+/// The Go agent adds the Kubernetes peer tags (`peer.k8s.*`) itself rather than reading them
+/// from span tags, so they are not in this list. Like the Go agent, it leaves out `region` and
+/// `aws_account`: the extension sets them from the function's own ARN, so they describe the
+/// caller rather than the called resource.
+///
 /// TODO: The source of truth is the Go agent's `basePeerTags` (derived from
-/// pkg/trace/semantics/mappings.json); this list is hand-copied here and in other Rust repos.
-/// Refactor so they stay in sync with the Go agent instead of each keeping its own copy.
-const DEFAULT_PEER_TAG_KEYS: &[&str] = &[
+/// pkg/trace/semantics/mappings.json); this list is hand-copied. serverless-components derives
+/// the same keys in `datadog-trace-agent::peer_tags::peer_tag_keys`: share that instead.
+pub(crate) const DEFAULT_PEER_TAG_KEYS: &[&str] = &[
     "_dd.base_service",
     "active_record.db.vendor",
     "amqp.destination",
     "amqp.exchange",
     "amqp.queue",
+    "aws.function.arn",
     "aws.queue.name",
+    "aws.queue.url",
     "aws.s3.bucket",
+    "aws.sns.topic.arn",
+    "aws.sns.topic_arn",
+    "aws.sqs.queue.url",
+    "aws.state_machine.arn",
+    "aws.step_functions.state_machine.arn",
+    "aws.stream.arn",
+    "aws.table.arn",
+    "aws.topic.arn",
     "bucketname",
     "cassandra.keyspace",
     "db.cassandra.contact.points",
@@ -53,15 +68,23 @@ const DEFAULT_PEER_TAG_KEYS: &[&str] = &[
     "db.name",
     "db.namespace",
     "db.system",
+    "db.system.name",
     "db.type",
     "dns.hostname",
+    "gcloud.project_id",
+    "gcp.pubsub.subscription.name",
+    "gcp.pubsub.topic.name",
     "grpc.host",
     "hostname",
     "http.host",
     "http.server_name",
+    "kafka.cluster.id",
+    "kafka.cluster_id",
     "messaging.destination",
     "messaging.destination.name",
     "messaging.kafka.bootstrap.servers",
+    "messaging.kafka.cluster.id",
+    "messaging.kafka.cluster_id",
     "messaging.rabbitmq.exchange",
     "messaging.system",
     "mongodb.db",
@@ -704,6 +727,71 @@ mod tests {
             peer_tags.iter().any(|t| t.starts_with("db.system:")),
             "Expected peer_tags to contain db.system, got: {peer_tags:?}"
         );
+    }
+
+    /// The list mirrors the Go agent's sorted, deduplicated `basePeerTags`.
+    #[test]
+    fn test_default_peer_tag_keys_sorted_and_unique() {
+        assert!(
+            DEFAULT_PEER_TAG_KEYS.windows(2).all(|w| w[0] < w[1]),
+            "DEFAULT_PEER_TAG_KEYS must be sorted and have no duplicates"
+        );
+    }
+
+    /// Spans to AWS, GCP and Kafka resources keep the resource identifier as a peer tag, so
+    /// stats can be attributed to the called resource. At least one source key per resource
+    /// concept, with both the Datadog and the OpenTelemetry spelling of the Kafka cluster ID,
+    /// plus `db.system.name`. Literals, so a typo in a tested key fails here.
+    #[tokio::test]
+    async fn test_resource_peer_tags_populated() {
+        let cases = [
+            (
+                "producer",
+                "aws.sqs.queue.url",
+                "https://sqs.us-east-1.amazonaws.com/123456789012/my-queue",
+            ),
+            (
+                "producer",
+                "aws.sns.topic.arn",
+                "arn:aws:sns:us-east-1:123456789012:my-topic",
+            ),
+            (
+                "client",
+                "aws.table.arn",
+                "arn:aws:dynamodb:us-east-1:123456789012:table/my-table",
+            ),
+            ("client", "gcloud.project_id", "my-project"),
+            ("producer", "gcp.pubsub.topic.name", "my-topic"),
+            (
+                "consumer",
+                "gcp.pubsub.subscription.name",
+                "my-subscription",
+            ),
+            ("producer", "kafka.cluster.id", "lkc-abc123"),
+            ("consumer", "messaging.kafka.cluster_id", "lkc-abc123"),
+            ("client", "db.system.name", "postgresql"),
+        ];
+        for (span_kind, key, value) in cases {
+            let config = Arc::new(Config::default());
+            let (service, handle) = StatsConcentratorService::new(config);
+            tokio::spawn(service.run());
+
+            let span = create_span_kind_span(span_kind, vec![(key, value)]);
+            handle.add(&span).unwrap();
+
+            let payload = handle
+                .flush(true)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("Expected stats for a {span_kind} span with {key}"));
+            let expected = format!("{key}:{value}");
+            let found = payload
+                .stats
+                .iter()
+                .flat_map(|b| &b.stats)
+                .any(|s| s.peer_tags.contains(&expected));
+            assert!(found, "Expected a stats entry with peer tag {expected}");
+        }
     }
 
     /// `additional_metric_tags` (populated from `DD_TRACE_STATS_ADDITIONAL_TAGS`, gated on
