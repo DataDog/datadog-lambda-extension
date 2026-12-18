@@ -45,16 +45,24 @@ enum InvocationNextProcessingMode {
     None,
 }
 
-/// The one INIT error when the proxy port is taken. The runtime still targets
+/// The one INIT error when the proxy cannot bind. The runtime still targets
 /// that address, so the message says what breaks and why.
-fn proxy_port_in_use_message(addr: &str, e: &std::io::Error) -> String {
-    format!(
-        "port {addr} is in use by another process, so the Datadog Runtime API proxy did not \
-        start. The runtime still sends its Runtime API calls to {addr} (set by \
-        /opt/datadog_wrapper or AWS_LWA_LAMBDA_RUNTIME_API_PROXY), so they go to that other \
-        process. AppSec and proxy-based instrumentation will not work, and the function can \
-        fail if that process is not a Runtime API proxy. Bind error: {e}"
-    )
+fn proxy_bind_error_message(addr: &str, e: &std::io::Error) -> String {
+    const TARGET: &str = "(set by /opt/datadog_wrapper or AWS_LWA_LAMBDA_RUNTIME_API_PROXY)";
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "port {addr} is in use by another process, so the Datadog Runtime API proxy did not \
+            start. The runtime still sends its Runtime API calls to {addr} {TARGET}, so they go \
+            to that other process. AppSec and proxy-based instrumentation will not work, and the \
+            function can fail if that process is not a Runtime API proxy. Bind error: {e}"
+        )
+    } else {
+        format!(
+            "the Datadog Runtime API proxy did not start on {addr}: {e}. The runtime still sends \
+            its Runtime API calls to {addr} {TARGET}, so they can fail. AppSec and proxy-based \
+            instrumentation will not work."
+        )
+    }
 }
 
 pub async fn start(
@@ -68,7 +76,7 @@ pub async fn start(
     // Bind here, so a taken port is a returned error, not a panic in the server task.
     let server = TcpListener::bind(&socket)
         .await
-        .map_err(|e| proxy_port_in_use_message(&socket.to_string(), &e))?;
+        .map_err(|e| proxy_bind_error_message(&socket.to_string(), &e))?;
     let shutdown_token = CancellationToken::new();
 
     let mut connector = HttpConnector::new();
@@ -638,6 +646,32 @@ mod tests {
             invocation_processor_service.run().await;
         });
         invocation_processor_handle
+    }
+
+    #[test]
+    fn bind_error_message_names_a_port_conflict_only_for_addr_in_use() {
+        let in_use = proxy_bind_error_message(
+            "0.0.0.0:9000",
+            &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+        );
+        assert!(
+            in_use.starts_with("port 0.0.0.0:9000 is in use by another process"),
+            "{in_use}"
+        );
+
+        let denied = proxy_bind_error_message(
+            "0.0.0.0:9000",
+            &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(
+            denied.starts_with("the Datadog Runtime API proxy did not start on 0.0.0.0:9000: "),
+            "{denied}"
+        );
+        assert!(!denied.contains("in use"), "{denied}");
+        assert!(
+            denied.contains("AppSec and proxy-based instrumentation will not work"),
+            "{denied}"
+        );
     }
 
     #[tokio::test]
