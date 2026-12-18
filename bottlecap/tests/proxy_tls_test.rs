@@ -70,15 +70,10 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
 -----END PRIVATE KEY-----
 ";
 
-/// Under `fips`, reqwest has no fallback provider and panics if none is installed, so this
-/// runs before the harness builds its own clients.
+/// Install the same provider as the extension before the harness builds its clients.
 fn install_crypto_provider() {
-    // Keep in sync with `traces::http_client::ensure_crypto_provider_initialized`, which is `pub(crate)`.
-    #[cfg(feature = "fips")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(not(feature = "fips"))]
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // A second install returns an error in FIPS mode; the provider is already installed.
+    let _ = bottlecap::fips::prepare_client_provider();
 }
 
 /// An HTTPS endpoint presenting the private-CA leaf for `localhost`. It decrypts and

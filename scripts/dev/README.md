@@ -67,8 +67,7 @@ artifacts through its own fingerprints, so a new worktree compiles only the
 machine, because the critical path is work it cannot cache
 (`cargo build --timings`, run under load): the `tikv-jemalloc-sys` build script
 (`configure` + `make`, 59 s), the `aws-lc-sys` build script (cmake, 21 s;
-pulled in by the `reqwest` build-dependency of `libddwaf-sys`, not linked into
-the binary), `libddwaf-sys` (10 s) and `zstd-sys` (9 s) build scripts, and then
+the standard build's TLS provider), `libddwaf-sys` (10 s) and `zstd-sys` (9 s) build scripts, and then
 the `bottlecap` crate itself (42 s + 11 s for the bin). sccache still pays off
 when CPU is scarce (CI, the 4-CPU Docker VM, or 12 agents building at once): with
 100 % hits the Rust dependency compiles cost almost no CPU. The `cc` crate also
