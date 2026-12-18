@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 // Environment variables for the Lambda execution environment info
 const QUALIFIER_ENV_VAR: &str = "AWS_LAMBDA_FUNCTION_VERSION";
 const RUNTIME_VAR: &str = "AWS_EXECUTION_ENV";
-const MEMORY_SIZE_VAR: &str = "AWS_LAMBDA_FUNCTION_MEMORY_SIZE";
+const MEMORY_SIZE_VAR: &str = config::aws::AWS_LAMBDA_FUNCTION_MEMORY_SIZE;
 pub const INIT_TYPE: &str = "AWS_LAMBDA_INITIALIZATION_TYPE";
 const INIT_TYPE_KEY: &str = "init_type";
 // Value for INIT_TYPE when the function is using SnapStart

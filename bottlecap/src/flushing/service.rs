@@ -216,16 +216,9 @@ impl FlushingService {
                     }
                     for item in retry {
                         let lf = self.logs_flusher.clone();
-                        match item.try_clone() {
-                            Some(item_clone) => {
-                                joinset.spawn(async move {
-                                    lf.flush(Some(item_clone)).await;
-                                });
-                            }
-                            None => {
-                                error!("FLUSHING_SERVICE | Can't clone redrive log payloads");
-                            }
-                        }
+                        joinset.spawn(async move {
+                            lf.flush(Some(item)).await;
+                        });
                     }
                 }
                 Err(e) => {

@@ -31,20 +31,7 @@ yanked = "warn"
 # strict parity.
 unmaintained = "workspace"
 unsound = "workspace"
-# RUSTSEC-2026-0285 is fixed in rustls >= 0.23.45, and RUSTSEC-2026-0346,
-# RUSTSEC-2026-0348, and RUSTSEC-2026-0349 in >= 0.23.46, but those versions
-# require aws-lc-rs >= 1.18, which pulls in AWS-LC-FIPS 4.x, pending FIPS
-# 140-3 certification. RUSTSEC-2026-0382 (rustls-webpki) is likewise only
-# patched in 0.103.16, which requires aws-lc-rs ^1.18. Remove these ignores
-# once a FIPS-certified aws-lc-rs is available. Trivy reports
-# RUSTSEC-2026-0285 as GHSA-2mjx-qc3c-rqvc, ignored in .trivyignore.yaml.
-#
 ignore = [
-    { id = "RUSTSEC-2026-0285", reason = "rustls fix needs aws-lc-rs >= 1.18 (AWS-LC-FIPS 4.x, uncertified)" },
-    { id = "RUSTSEC-2026-0346", reason = "rustls fix needs aws-lc-rs >= 1.18 (AWS-LC-FIPS 4.x, uncertified)" },
-    { id = "RUSTSEC-2026-0348", reason = "rustls fix needs aws-lc-rs >= 1.18 (AWS-LC-FIPS 4.x, uncertified)" },
-    { id = "RUSTSEC-2026-0349", reason = "rustls fix needs aws-lc-rs >= 1.18 (AWS-LC-FIPS 4.x, uncertified)" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki fix needs aws-lc-rs ^1.18 (AWS-LC-FIPS 4.x, uncertified)" },
     { id = "RUSTSEC-2026-0410", reason = "wasm32 only; the extension ships on Linux" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; replace with rustls-pki-types PEM parsing (code change, not a version bump)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no patched release; replacing it requires migrating telemetry timestamps and AWS request signing" },
@@ -61,6 +48,7 @@ highlight = "all"
 # Today's duplicates, oldest version(s) listed, with the crate that holds it
 # back. Remove an entry when the holder moves.
 skip = [
+    { crate = "bindgen@0.72", reason = "libddwaf-sys (build only); aws-lc-fips-sys 0.14 is on 0.73" },
     { crate = "bitflags@1", reason = "nix 0.26 (bottlecap)" },
     { crate = "foldhash@0.1", reason = "hashbrown 0.15 via datadog-opentelemetry, dogstatsd, libdd-*" },
     { crate = "getrandom@0.2", reason = "rand 0.8 and ring" },
@@ -69,22 +57,22 @@ skip = [
     { crate = "itertools@0.11", reason = "bindgen and lalrpop (build only)" },
     { crate = "linux-raw-sys@0.4", reason = "rustix 0.38 via which (build only)" },
     { crate = "nix@0.26", reason = "bottlecap pins 0.26; libdd-common is on 0.29" },
+    { crate = "nom@7", reason = "cexpr via bindgen (build only)" },
     { crate = "opentelemetry-semantic-conventions@0.30", reason = "bottlecap pins 0.30; datadog-opentelemetry is on 0.32" },
     { crate = "ordered-float@2", reason = "serde-value via serde-aux" },
-    { crate = "prost@0.13", reason = "datadog-protos (saluki pin) and tonic 0.13" },
-    { crate = "prost-derive@0.13", reason = "prost 0.13" },
-    { crate = "prost-types@0.13", reason = "datadog-protos (saluki pin)" },
     { crate = "rand@0.8", reason = "bottlecap, datadog-opentelemetry, libdd-trace-utils; opentelemetry_sdk is on 0.9" },
     { crate = "rand_chacha@0.3", reason = "rand 0.8" },
     { crate = "rand_core@0.6", reason = "rand 0.8" },
     { crate = "rustix@0.38", reason = "which 4 (build only)" },
+    { crate = "shlex@1", reason = "bindgen 0.72 and cc (build only); bindgen 0.73 is on 2" },
     { crate = "thiserror@1", reason = "bottlecap, datadog-opentelemetry, dogstatsd, libdd-capabilities; libdd-remote-config and opentelemetry are on 2" },
     { crate = "thiserror-impl@1", reason = "thiserror 1" },
-    { crate = "tonic@0.13", reason = "datadog-protos (saluki pin)" },
     { crate = "webpki-roots@0.26", reason = "hyper-http-proxy; 0.26.11 is a shim over 1.x" },
 ]
 skip-tree = []
-deny = []
+deny = [
+    { crate = "aws-lc-fips-sys:>=0.15", reason = "blocks uncertified AWS-LC-FIPS 5.x (mirrors Cargo.toml aws-lc-rs <1.20 bound; CMVP #5595/#5596 cover 4.x only)" },
+]
 
 [sources]
 unknown-registry = "deny"
