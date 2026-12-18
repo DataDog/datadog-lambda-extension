@@ -11,6 +11,21 @@ use std::sync::Arc;
 use std::{collections::HashMap, error::Error, fs::File, io::BufReader};
 use tracing::{debug, error, warn};
 
+/// Listen backlog for the local listeners; the kernel caps it at `net.core.somaxconn`.
+const LISTEN_BACKLOG: u32 = 1024;
+
+/// Binds a listening socket on `127.0.0.1:port`. Connections are accepted (and
+/// queued) from here on, before anything serves them.
+///
+/// Sets `SO_REUSEADDR` like `tokio::net::TcpListener::bind`. Must run inside
+/// the tokio runtime.
+pub fn bind_loopback(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
 #[must_use]
 pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
     build_client(config, true).unwrap_or_else(|e| {
