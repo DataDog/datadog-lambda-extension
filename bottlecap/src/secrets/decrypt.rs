@@ -320,7 +320,9 @@ async fn fetch_additional_endpoints<T: serde::de::DeserializeOwned>(
 
 fn clean_api_key(maybe_key: Option<String>) -> Option<String> {
     if let Some(key) = maybe_key {
-        let clean_key = key.trim_end_matches('\n').replace(' ', "").clone();
+        // API keys never hold whitespace: drop all of it, `\r` and `\n` inside included, so
+        // the key is a valid header value.
+        let clean_key: String = key.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         if !clean_key.is_empty() {
             return Some(clean_key);
         }
@@ -840,6 +842,10 @@ mod tests {
         assert_eq!(key.expect("it should parse the key"), "32alxcxf");
         let key = clean_api_key(Some("   \n".to_string()));
         assert_eq!(key, None);
+        let key = clean_api_key(Some("\t32alxcxf\r\n".to_string()));
+        assert_eq!(key.expect("it should parse the key"), "32alxcxf");
+        let key = clean_api_key(Some("32al\r\nxcxf".to_string()));
+        assert_eq!(key.expect("it should parse the key"), "32alxcxf");
     }
 
     // `fetch_additional_endpoints` relies on `extract_secret_string` passing these blobs through

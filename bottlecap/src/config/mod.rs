@@ -42,7 +42,75 @@ pub fn get_config(config_directory: &Path) -> Config {
         config.ext.apm_error_tps = Some(tps);
     }
     config.ext.apply_experimental_features_gate();
+    sanitize_intake_urls(&mut config);
+    reject_zero_flush_interval(&mut config.ext);
     config
+}
+
+/// A zero interval would flush in a tight loop, and `tokio::time::interval(0)` panics.
+fn reject_zero_flush_interval(ext: &mut LambdaConfig) {
+    if let UpstreamFlushStrategy::Periodically(p)
+    | UpstreamFlushStrategy::EndPeriodically(p)
+    | UpstreamFlushStrategy::Continuously(p) = &ext.serverless_flush_strategy
+        && p.interval == 0
+    {
+        tracing::warn!("Invalid flush strategy interval of 0 ms, using the default flush strategy");
+        ext.serverless_flush_strategy = UpstreamFlushStrategy::Default;
+    }
+}
+
+/// Drops the userinfo, query and fragment of a URL, which can hold credentials, so the URL
+/// can go in a log line. It works on invalid URLs too.
+#[must_use]
+pub fn redact_url(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        format!("{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    }
+}
+
+/// Trims the site. Like datadog-agent, an invalid site or APM URL turns off what uses it
+/// instead of a fallback to another region: after this, an empty `site` or `apm_dd_url`
+/// means that data is not sent.
+fn sanitize_intake_urls(config: &mut Config) {
+    use libdd_trace_utils::config_utils::trace_intake_url;
+    use std::str::FromStr;
+
+    let raw_site = config.site.clone();
+    let mut site = raw_site.trim().to_string();
+    if dogstatsd::datadog::Site::new(site.clone()).is_err() {
+        tracing::error!(
+            "Misconfiguration: invalid site {:?}, data that uses the site will not be sent",
+            redact_url(&raw_site)
+        );
+        site.clear();
+    }
+    if site != raw_site {
+        // The upstream loader derives these from the raw site when they are not set.
+        let derived = |url: String| if site.is_empty() { String::new() } else { url };
+        if config.logs_config_logs_dd_url == format!("https://http-intake.logs.{raw_site}") {
+            config.logs_config_logs_dd_url = derived(format!("https://http-intake.logs.{site}"));
+        }
+        if config.apm_dd_url == trace_intake_url(&raw_site) {
+            config.apm_dd_url = derived(trace_intake_url(&site));
+        }
+        config.site = site;
+    }
+
+    if !config.apm_dd_url.is_empty() && hyper::Uri::from_str(&config.apm_dd_url).is_err() {
+        tracing::error!(
+            "Misconfiguration: invalid APM URL {:?}, traces will not be sent",
+            redact_url(&config.apm_dd_url)
+        );
+        config.apm_dd_url.clear();
+    }
 }
 // ---------------------------------------------------------------------------
 // LambdaConfig — bottlecap's `ConfigExtension` for the shared
@@ -513,6 +581,78 @@ mod lambda_config_tests {
     }
 
     #[test]
+    fn redact_url_drops_credentials() {
+        assert_eq!(
+            redact_url("https://user:secret@bad host/path?token=abc#frag"),
+            "https://bad host/path"
+        );
+        assert_eq!(redact_url("user:secret@datadoghq.com"), "datadoghq.com");
+        assert_eq!(
+            redact_url("https://trace.agent.datadoghq.com/api/v0.2/traces"),
+            "https://trace.agent.datadoghq.com/api/v0.2/traces"
+        );
+    }
+
+    #[test]
+    fn invalid_site_turns_off_site_derived_urls() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", "datadoghq.com/bad path");
+            Ok(())
+        });
+        assert_eq!(config.site, "");
+        assert_eq!(config.apm_dd_url, "");
+        assert_eq!(config.logs_config_logs_dd_url, "");
+    }
+
+    #[test]
+    fn invalid_site_keeps_explicit_urls() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", "datadoghq.com/bad path");
+            jail.set_env("DD_APM_DD_URL", "https://trace.example.com");
+            jail.set_env("DD_LOGS_CONFIG_LOGS_DD_URL", "https://logs.example.com");
+            Ok(())
+        });
+        assert_eq!(config.site, "");
+        assert_eq!(
+            config.apm_dd_url,
+            "https://trace.example.com/api/v0.2/traces"
+        );
+        assert_eq!(config.logs_config_logs_dd_url, "https://logs.example.com");
+    }
+
+    #[test]
+    fn site_is_trimmed() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", " datadoghq.eu\n");
+            Ok(())
+        });
+        assert_eq!(config.site, "datadoghq.eu");
+        assert_eq!(
+            config.apm_dd_url,
+            "https://trace.agent.datadoghq.eu/api/v0.2/traces"
+        );
+        assert_eq!(
+            config.logs_config_logs_dd_url,
+            "https://http-intake.logs.datadoghq.eu"
+        );
+    }
+
+    #[test]
+    fn invalid_apm_dd_url_turns_off_traces_only() {
+        let config = load(|jail| {
+            jail.set_env("DD_SITE", "datadoghq.eu");
+            jail.set_env("DD_APM_DD_URL", "https://bad host");
+            Ok(())
+        });
+        assert_eq!(config.apm_dd_url, "");
+        assert_eq!(config.site, "datadoghq.eu");
+        assert_eq!(
+            config.logs_config_logs_dd_url,
+            "https://http-intake.logs.datadoghq.eu"
+        );
+    }
+
+    #[test]
     fn defaults_match_lambda_config_default() {
         let config = load(|_| Ok(()));
         assert_eq!(config.ext, LambdaConfig::default());
@@ -712,6 +852,21 @@ mod lambda_config_tests {
             config.ext.serverless_flush_strategy,
             UpstreamFlushStrategy::Default
         );
+    }
+
+    #[test]
+    fn flush_strategy_zero_interval_falls_back_to_default() {
+        for strategy in ["periodically,0", "end,0", "continuously,0"] {
+            let config = load(|jail| {
+                jail.set_env("DD_SERVERLESS_FLUSH_STRATEGY", strategy);
+                Ok(())
+            });
+            assert_eq!(
+                config.ext.serverless_flush_strategy,
+                UpstreamFlushStrategy::Default,
+                "{strategy}"
+            );
+        }
     }
 
     #[test]
