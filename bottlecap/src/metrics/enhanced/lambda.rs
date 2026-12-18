@@ -9,6 +9,7 @@ use dogstatsd::{aggregator::AggregatorHandle, metric};
 use std::collections::HashMap;
 use std::env::consts::ARCH;
 use std::sync::Arc;
+use tokio::time::Instant;
 use tracing::debug;
 use tracing::error;
 
@@ -648,7 +649,7 @@ impl Lambda {
         self.enhanced_metrics_handle.resume_monitoring();
     }
 
-    /// Pause monitoring without emitting metrics. Used in managed instance mode to pause between invocations.
+    /// Pause monitoring without emitting metrics.
     pub fn pause_usage_metrics_monitoring(&self) {
         if !self.config.ext.enhanced_metrics {
             return;
@@ -792,8 +793,11 @@ pub struct EnhancedMetricData {
     pub network_offset: Option<NetworkData>,
     pub cpu_offset: Option<CPUData>,
     pub uptime_offset: Option<f64>,
+    /// When the offsets were taken, which is when the invocation's metric window opened.
+    pub start_time: Instant,
 }
 
+// Equality compares the `/proc` snapshots, not when they were taken.
 impl PartialEq for EnhancedMetricData {
     fn eq(&self, other: &Self) -> bool {
         self.network_offset == other.network_offset
