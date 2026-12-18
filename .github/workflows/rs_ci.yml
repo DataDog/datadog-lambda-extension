@@ -7,6 +7,8 @@ on:
       - main
       # The Datadog MergeQueue tests each PR on one of these branches, on top of the latest main.
       - "mq-working-branch-*"
+  # GitHub's merge queue runs the required checks on its own branches through this event.
+  merge_group:
   workflow_dispatch:
 
 env:
