@@ -330,19 +330,10 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
 -----END PRIVATE KEY-----
 ";
 
-    /// Installs a process-default rustls `CryptoProvider` matching the build's
-    /// TLS backend (mirrors `traces/http_client.rs`); idempotent across tests.
-    fn ensure_crypto_provider() {
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     /// Spawns a local HTTPS (HTTP/1.1-over-TLS) server presenting the test leaf
     /// certificate (signed by `TEST_CA_CERT_PEM`); returns the bound port.
     async fn spawn_tls_server() -> u16 {
-        ensure_crypto_provider();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
         let certs = rustls_pemfile::certs(&mut BufReader::new(TEST_SERVER_CERT_PEM.as_bytes()))
             .collect::<Result<Vec<_>, _>>()
             .expect("parse test server cert");
