@@ -108,6 +108,11 @@ pub struct LambdaConfig {
 
     pub span_dedup_timeout: Option<Duration>,
     pub api_key_secret_reload_interval: Option<Duration>,
+    /// `DD_AWS_SECRETS_CONNECT_TIMEOUT`, in seconds: bounds DNS, TCP connect and the TLS
+    /// handshake on the direct AWS calls that fetch the API key and secrets (KMS, Secrets
+    /// Manager, SSM, `SnapStart` credentials), not the response. Whole seconds, defaults to 10 s.
+    /// 0 or a negative value turns it off (`None`), as before the option existed.
+    pub aws_secrets_connect_timeout: Option<Duration>,
     pub serverless_appsec_enabled: bool,
     pub appsec_rules: Option<String>,
     pub appsec_waf_timeout: Duration,
@@ -185,6 +190,7 @@ impl Default for LambdaConfig {
             apm_error_tps: None,
             span_dedup_timeout: None,
             api_key_secret_reload_interval: None,
+            aws_secrets_connect_timeout: Some(Duration::from_secs(10)),
             serverless_appsec_enabled: false,
             appsec_rules: None,
             appsec_waf_timeout: Duration::from_millis(5),
@@ -295,6 +301,9 @@ pub struct LambdaConfigSource {
     pub span_dedup_timeout: Option<Duration>,
     #[serde(deserialize_with = "deser_dur_secs_ignore_zero")]
     pub api_key_secret_reload_interval: Option<Duration>,
+    /// Whole seconds; `merge_from` turns 0 or less into no timeout.
+    #[serde(deserialize_with = "deser_opt_lossless")]
+    pub aws_secrets_connect_timeout: Option<i64>,
 
     #[serde(deserialize_with = "deser_opt_bool")]
     pub serverless_appsec_enabled: Option<bool>,
@@ -393,6 +402,13 @@ impl DatadogConfigExtension for LambdaConfig {
 
         if let Some(tps) = source.apm_config.errors_per_second {
             self.apm_error_tps = Some(tps);
+        }
+
+        if let Some(secs) = source.aws_secrets_connect_timeout {
+            self.aws_secrets_connect_timeout = u64::try_from(secs)
+                .ok()
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs);
         }
 
         // data_streams_enabled (source / DD_DATA_STREAMS_ENABLED) →
@@ -1342,6 +1358,41 @@ mod lambda_config_tests {
         });
         assert_eq!(
             config.ext.api_key_secret_reload_interval,
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn aws_secrets_connect_timeout_from_env() {
+        let config = load(|jail| {
+            jail.set_env("DD_AWS_SECRETS_CONNECT_TIMEOUT", "3");
+            Ok(())
+        });
+        assert_eq!(
+            config.ext.aws_secrets_connect_timeout,
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn aws_secrets_connect_timeout_zero_or_negative_disables() {
+        for value in ["0", "-1"] {
+            let config = load(|jail| {
+                jail.set_env("DD_AWS_SECRETS_CONNECT_TIMEOUT", value);
+                Ok(())
+            });
+            assert_eq!(config.ext.aws_secrets_connect_timeout, None, "{value}");
+        }
+    }
+
+    #[test]
+    fn aws_secrets_connect_timeout_non_integer_keeps_default() {
+        let config = load(|jail| {
+            jail.set_env("DD_AWS_SECRETS_CONNECT_TIMEOUT", "2.5");
+            Ok(())
+        });
+        assert_eq!(
+            config.ext.aws_secrets_connect_timeout,
             Some(Duration::from_secs(10))
         );
     }

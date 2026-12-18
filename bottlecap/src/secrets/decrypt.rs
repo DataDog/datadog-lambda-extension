@@ -34,9 +34,10 @@ pub async fn resolve_secrets(
 
         // The delegated-auth path (dd_org_uuid) talks to a Datadog endpoint and so uses
         // `shared_client` below, which does honor the proxy and tls_cert_file settings.
-        let client = build_direct_aws_client().ok_or_else(|| {
-            ApiKeyResolveError::Transient("could not build the AWS client".to_string())
-        })?;
+        let client =
+            build_direct_aws_client(config.ext.aws_secrets_connect_timeout).ok_or_else(|| {
+                ApiKeyResolveError::Transient("could not build the AWS client".to_string())
+            })?;
 
         let aws_credentials = get_aws_credentials(&client).await.ok_or_else(|| {
             ApiKeyResolveError::Transient("could not get AWS credentials".to_string())
@@ -171,8 +172,15 @@ fn aws_error_type(body: &str) -> String {
 /// direct, or through VPC endpoints that also present public certs). `skip_ssl_validation` is
 /// deliberately not applied here either — we do not disable certificate validation on the calls
 /// that fetch credentials and secrets.
-fn build_direct_aws_client() -> Option<Client> {
-    let builder = match create_reqwest_client_builder() {
+///
+/// `connect_timeout` bounds DNS, TCP connect and the TLS handshake, not the response, so a slow
+/// but healthy AWS call still completes. Without it, a stalled handshake holds API-key
+/// resolution, and every flush waiting on it: about 30 s when a firewall drops the post-quantum
+/// `ClientHello` (reqwest's Linux `tcp_user_timeout`), and with no limit when the peer
+/// acknowledges but never answers. `None` (`DD_AWS_SECRETS_CONNECT_TIMEOUT` of 0 or less) leaves
+/// reqwest's defaults, as before the option existed.
+fn build_direct_aws_client(connect_timeout: Option<Duration>) -> Option<Client> {
+    let mut builder = match create_reqwest_client_builder() {
         Ok(builder) => builder,
         Err(err) => {
             error!("Error creating reqwest client builder: {}", err);
@@ -180,6 +188,9 @@ fn build_direct_aws_client() -> Option<Client> {
         }
     };
 
+    if let Some(connect_timeout) = connect_timeout {
+        builder = builder.connect_timeout(connect_timeout);
+    }
     match builder.build() {
         Ok(client) => Some(client),
         Err(err) => {
@@ -190,11 +201,9 @@ fn build_direct_aws_client() -> Option<Client> {
 }
 
 /// Bounds the `SnapStart` credentials fetch and each individual secret fetch in
-/// `resolve_additional_endpoints_secrets`. Neither `build_direct_aws_client()`'s client nor the
-/// underlying `request()` helper has a request timeout, so an unreachable endpoint (e.g. no VPC
-/// route to Secrets Manager, or to the `SnapStart` container-credentials endpoint) would
-/// otherwise hang extension init indefinitely instead of falling back to the plaintext config as
-/// documented.
+/// `resolve_additional_endpoints_secrets`, so that an unreachable endpoint (e.g. no VPC route to
+/// Secrets Manager, or to the `SnapStart` container-credentials endpoint) falls back to the
+/// plaintext config as documented instead of hanging extension init.
 const ADDITIONAL_ENDPOINTS_SECRET_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether `config` sets any `DD_*_ADDITIONAL_ENDPOINTS_SECRET_ARN`, so that
@@ -222,7 +231,7 @@ pub async fn resolve_additional_endpoints_secrets(
         return;
     }
 
-    let Some(client) = build_direct_aws_client() else {
+    let Some(client) = build_direct_aws_client(config.ext.aws_secrets_connect_timeout) else {
         error!("Could not build AWS client, skipping additional-endpoints secret resolution");
         return;
     };
@@ -888,6 +897,116 @@ mod tests {
         resolve_additional_endpoints_secrets(&mut config, &aws_config).await;
 
         assert_eq!(config, expected);
+    }
+
+    /// A credentials endpoint that accepts TCP, acknowledges the `ClientHello` and never answers
+    /// must not hold API-key resolution forever. No TCP-level timeout ends this case.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn test_resolve_secrets_times_out_on_stalled_tls_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        // SAFETY: `#[serial]` keeps other serial tests from running while the env changes.
+        unsafe {
+            std::env::remove_var("AWS_ACCESS_KEY_ID");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+            std::env::set_var(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("https://{addr}/"),
+            );
+            std::env::set_var("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token");
+        }
+
+        let mut config = Config::default();
+        config.ext.kms_api_key = "encrypted".to_string();
+        let connect_timeout = config
+            .ext
+            .aws_secrets_connect_timeout
+            .expect("default connect timeout");
+        let config = Arc::new(config);
+        let aws_config = Arc::new(AwsConfig {
+            region: "us-east-1".to_string(),
+            aws_lwa_proxy_lambda_runtime_api: None,
+            function_name: "arn:some-function".to_string(),
+            sandbox_init_time: Instant::now(),
+            runtime_api: String::new(),
+            exec_wrapper: None,
+            initialization_type: "on-demand".into(),
+        });
+        let shared_client = crate::http::get_client(&config);
+
+        // The paused clock jumps to the next timer once every task waits, so this returns at
+        // once with the timeout and hits the outer bound only if no timeout is set.
+        let result = tokio::time::timeout(
+            connect_timeout * 4,
+            resolve_secrets(config, aws_config, shared_client),
+        )
+        .await;
+
+        unsafe {
+            std::env::remove_var("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+            std::env::remove_var("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        }
+        assert!(
+            matches!(result, Ok(Err(ApiKeyResolveError::Transient(_)))),
+            "expected a transient error from the connect timeout, got {result:?}"
+        );
+    }
+
+    /// The connect timeout must not cut off an endpoint that connects at once but answers slowly.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn test_slow_response_after_connect_still_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let connect_timeout = Duration::from_secs(5);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(connect_timeout * 3).await;
+            let body = r#"{"AccessKeyId":"id","SecretAccessKey":"secret","Token":"token"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+        // SAFETY: `#[serial]` keeps other serial tests from running while the env changes.
+        unsafe {
+            std::env::remove_var("AWS_ACCESS_KEY_ID");
+            std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+            std::env::set_var(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("http://{addr}/"),
+            );
+            std::env::set_var("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token");
+        }
+
+        let client = build_direct_aws_client(Some(connect_timeout)).expect("client");
+        let credentials = get_aws_credentials(&client).await;
+
+        unsafe {
+            std::env::remove_var("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+            std::env::remove_var("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        }
+        assert_eq!(
+            credentials.map(|c| c.aws_access_key_id),
+            Some("id".to_string())
+        );
     }
 
     #[test]
