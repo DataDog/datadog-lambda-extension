@@ -334,9 +334,21 @@ impl TraceChunkProcessor for ChunkProcessor {
                     .insert("_dd.base_service".to_string(), base_service);
             }
 
-            self.tags_provider.get_tags_map().iter().for_each(|(k, v)| {
-                span.meta.insert(k.clone(), v.clone());
-            });
+            // Function tags describe this function. A span that calls another resource uses some
+            // of the same keys for that resource (`aws_account`, `region`, `functionname`), so it
+            // keeps its own values. Every other span, including the invocation span, gets the
+            // function's values.
+            let calls_other_resource = matches!(
+                span.meta.get("span.kind").map(String::as_str),
+                Some("client" | "producer" | "consumer")
+            );
+            for (k, v) in self.tags_provider.get_tags_map() {
+                if calls_other_resource {
+                    span.meta.entry(k.clone()).or_insert_with(|| v.clone());
+                } else {
+                    span.meta.insert(k.clone(), v.clone());
+                }
+            }
 
             // Stamp `_dd.compute_stats="1"` to tell the backend to compute trace stats ONLY
             // when nobody else did: neither the extension (lambda_extension_compute_stats)
@@ -980,10 +992,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     #[cfg_attr(miri, ignore)]
     async fn test_process_trace() {
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
         let start = get_current_timestamp_nanos();
 
         let tags_provider = create_tags_provider(create_test_config());
@@ -1088,6 +1097,91 @@ mod tests {
             None,
         );
         assert!(tracer_payload.is_none());
+    }
+
+    #[test]
+    fn test_function_tags_do_not_replace_client_span_tags() {
+        let config = create_test_config();
+        let tags_provider = create_tags_provider(config.clone());
+        let processor = ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: default_error_sampler(),
+            error_rare_sample_tracer_drop: false,
+        };
+        // A client span whose tags describe the called resource: a table in another account and
+        // Region, or another function.
+        let mut span = make_tracer_drop_span(1, 1.0, 0, None);
+        span.meta
+            .insert("span.kind".to_string(), "client".to_string());
+        span.meta
+            .insert("aws_account".to_string(), "210987654321".to_string());
+        span.meta
+            .insert("region".to_string(), "eu-west-1".to_string());
+        span.meta
+            .insert("functionname".to_string(), "called-function".to_string());
+
+        let (payload_info, _) = processor.process_traces(
+            config,
+            tags_provider,
+            create_test_header_tags(),
+            vec![vec![span]],
+            0,
+            None,
+        );
+        let send_data = payload_info.expect("expected Some payload").builder.build();
+        let span = trace_spans(send_data.get_payloads())
+            .next()
+            .expect("expected a span");
+
+        assert_eq!(span.meta["aws_account"], "210987654321");
+        assert_eq!(span.meta["region"], "eu-west-1");
+        assert_eq!(span.meta["functionname"], "called-function");
+        // Keys the span does not set still come from the function tags.
+        assert_eq!(span.meta["account_id"], "123456789012");
+        assert_eq!(
+            span.meta["function_arn"],
+            "arn:aws:lambda:us-west-2:123456789012:function:my-function"
+        );
+        assert_eq!(span.meta["env"], "test-env");
+        assert_eq!(span.meta["test"], "tag");
+    }
+
+    #[test]
+    fn test_function_tags_replace_invocation_span_tags() {
+        let config = create_test_config();
+        let tags_provider = create_tags_provider(config.clone());
+        let processor = ServerlessTraceProcessor {
+            obfuscation_config: Arc::new(ObfuscationConfig::default()),
+            error_sampler: default_error_sampler(),
+            error_rare_sample_tracer_drop: false,
+        };
+        // Tracers set a lowercased `functionname` on the invocation span. The function's own
+        // name must win, so every invocation span carries the same value.
+        let mut span = make_tracer_drop_span(1, 1.0, 0, None);
+        span.name = "aws.lambda".to_string();
+        span.meta
+            .insert("span.kind".to_string(), "server".to_string());
+        span.meta.insert(
+            "functionname".to_string(),
+            "lowercased-function".to_string(),
+        );
+
+        let (payload_info, _) = processor.process_traces(
+            config,
+            tags_provider,
+            create_test_header_tags(),
+            vec![vec![span]],
+            0,
+            None,
+        );
+        let send_data = payload_info.expect("expected Some payload").builder.build();
+        let span = trace_spans(send_data.get_payloads())
+            .next()
+            .expect("expected a span");
+
+        assert_eq!(span.meta["functionname"], "my-function");
+        assert_eq!(span.meta["region"], "us-west-2");
+        assert_eq!(span.meta["aws_account"], "123456789012");
     }
 
     #[test]
@@ -2940,10 +3034,7 @@ mod tests {
     async fn test_stats_skip_guard_via_send_processed_traces() {
         use crate::traces::stats_concentrator_service::StatsConcentratorService;
 
-        #[cfg(feature = "fips")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(not(feature = "fips"))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::traces::http_client::ensure_crypto_provider_initialized();
 
         // (compute_on_extension, client_computed_stats) -> stats payload expected?
         let cases = [
