@@ -287,12 +287,10 @@ impl Processor {
             // Collect offsets for network and cpu metrics
             let network_offset: Option<NetworkData> = proc::get_network_data().ok();
             let cpu_offset: Option<CPUData> = proc::get_cpu_data().ok();
-            let uptime_offset: Option<f64> = proc::get_uptime().ok();
 
             let enhanced_metric_offsets = Some(EnhancedMetricData {
                 network_offset,
                 cpu_offset,
-                uptime_offset,
             });
             self.context_buffer
                 .add_enhanced_metric_data(&request_id, enhanced_metric_offsets);
@@ -721,10 +719,8 @@ impl Processor {
 
         // Process enhanced metrics if available
         if let Some(offsets) = &context.enhanced_metric_data {
-            self.enhanced_metrics.set_cpu_utilization_enhanced_metrics(
-                offsets.cpu_offset.clone(),
-                offsets.uptime_offset,
-            );
+            self.enhanced_metrics
+                .set_cpu_utilization_enhanced_metrics(offsets.cpu_offset.clone());
         }
 
         // Add dynamic and trigger tags

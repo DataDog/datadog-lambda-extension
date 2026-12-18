@@ -12,6 +12,9 @@ use std::sync::Arc;
 use tracing::debug;
 use tracing::error;
 
+// Minimum elapsed CPU time per core for a utilization reading: 10 ticks at the default USER_HZ of 100
+const MIN_CPU_UTILIZATION_WINDOW_MS: f64 = 100.0;
+
 pub struct Lambda {
     pub aggr_handle: AggregatorHandle,
     pub config: Arc<crate::config::Config>,
@@ -369,32 +372,44 @@ impl Lambda {
     pub(crate) fn generate_cpu_utilization_enhanced_metrics(
         cpu_data_offset: &CPUData,
         cpu_data_end: &CPUData,
-        uptime_data_offset: f64,
-        uptime_data_end: f64,
         aggr: &AggregatorHandle,
         tags: Option<SortedTags>,
     ) {
         let num_cores = cpu_data_end.individual_cpu_idle_times.len() as f64;
-        let uptime = uptime_data_end - uptime_data_offset;
+        // Elapsed time comes from the same /proc/stat reads as idle time, so a freeze between reads is not
+        // counted as busy time
+        let total_elapsed_time = cpu_data_end.total_time_ms - cpu_data_offset.total_time_ms;
+        let elapsed_time_per_core = total_elapsed_time / num_cores;
         let total_idle_time = cpu_data_end.total_idle_time_ms - cpu_data_offset.total_idle_time_ms;
-
-        // Validation: uptime should be positive and meaningful
-        if uptime <= 0.0 {
-            debug!(
-                "Invalid uptime delta: {}, skipping CPU utilization metrics",
-                uptime
-            );
-            return;
-        }
-
-        let mut max_idle_time = 0.0;
-        let mut min_idle_time = f64::MAX;
         let now = std::time::UNIX_EPOCH
             .elapsed()
             .expect("unable to poll clock, unrecoverable")
             .as_secs()
             .try_into()
             .unwrap_or_default();
+
+        // The core count does not depend on the window length
+        let mut metrics = vec![Metric::new(
+            constants::NUM_CORES_METRIC.into(),
+            MetricValue::distribution(num_cores),
+            tags.clone(),
+            Some(now),
+        )];
+
+        // A window of a few clock ticks can only read as 0%, 50%, or 100%, so it is not meaningful
+        if elapsed_time_per_core < MIN_CPU_UTILIZATION_WINDOW_MS {
+            debug!(
+                "CPU time window too short ({} ms per core), skipping CPU utilization metrics",
+                elapsed_time_per_core
+            );
+            if let Err(e) = aggr.insert_batch(metrics) {
+                error!("Failed to insert cpu utilization metrics: {}", e);
+            }
+            return;
+        }
+
+        let mut max_idle_time = 0.0;
+        let mut min_idle_time = f64::MAX;
         for (cpu_name, cpu_idle_time) in &cpu_data_end.individual_cpu_idle_times {
             if let Some(cpu_idle_time_offset) =
                 cpu_data_offset.individual_cpu_idle_times.get(cpu_name)
@@ -415,23 +430,25 @@ impl Lambda {
         // Maximally utilized CPU is the one with the least time spent in the idle process
         // Multiply by 100 to report as percentage
         // Prevent negative values but allow overflow
-        let cpu_max_utilization = (((uptime - min_idle_time) / uptime) * 100.0).max(0.0);
+        let cpu_max_utilization =
+            (((elapsed_time_per_core - min_idle_time) / elapsed_time_per_core) * 100.0).max(0.0);
 
         // Minimally utilized CPU is the one with the most time spent in the idle process
         // Multiply by 100 to report as percentage
         // Prevent negative values but allow overflow
-        let cpu_min_utilization = (((uptime - max_idle_time) / uptime) * 100.0).max(0.0);
+        let cpu_min_utilization =
+            (((elapsed_time_per_core - max_idle_time) / elapsed_time_per_core) * 100.0).max(0.0);
 
-        // CPU total utilization is the proportion of total non-idle time to the total uptime across all cores
+        // CPU total utilization is the proportion of total non-idle time to the total elapsed time across all cores
         // Prevent negative values but allow overflow
         let cpu_total_utilization_decimal =
-            (((uptime * num_cores) - total_idle_time) / (uptime * num_cores)).max(0.0);
+            ((total_elapsed_time - total_idle_time) / total_elapsed_time).max(0.0);
         // Multiply by 100 to report as percentage
         let cpu_total_utilization_pct = cpu_total_utilization_decimal * 100.0;
         // Multiply by num_cores to report in terms of cores
         let cpu_total_utilization = cpu_total_utilization_decimal * num_cores;
 
-        let metrics = vec![
+        metrics.extend([
             Metric::new(
                 constants::CPU_TOTAL_UTILIZATION_PCT_METRIC.into(),
                 MetricValue::distribution(cpu_total_utilization_pct),
@@ -441,12 +458,6 @@ impl Lambda {
             Metric::new(
                 constants::CPU_TOTAL_UTILIZATION_METRIC.into(),
                 MetricValue::distribution(cpu_total_utilization),
-                tags.clone(),
-                Some(now),
-            ),
-            Metric::new(
-                constants::NUM_CORES_METRIC.into(),
-                MetricValue::distribution(num_cores),
                 tags.clone(),
                 Some(now),
             ),
@@ -462,18 +473,14 @@ impl Lambda {
                 tags,
                 Some(now),
             ),
-        ];
+        ]);
 
         if let Err(e) = aggr.insert_batch(metrics) {
             error!("Failed to insert cpu utilization metrics: {}", e);
         }
     }
 
-    pub fn set_cpu_utilization_enhanced_metrics(
-        &self,
-        cpu_offset: Option<CPUData>,
-        uptime_offset: Option<f64>,
-    ) {
+    pub fn set_cpu_utilization_enhanced_metrics(&self, cpu_offset: Option<CPUData>) {
         if !self.config.ext.enhanced_metrics {
             return;
         }
@@ -481,19 +488,16 @@ impl Lambda {
         let aggr_handle = self.aggr_handle.clone();
 
         let cpu_data = proc::get_cpu_data();
-        let uptime_data = proc::get_uptime();
-        match (cpu_offset, cpu_data, uptime_offset, uptime_data) {
-            (Some(cpu_offset), Ok(cpu_data), Some(uptime_offset), Ok(uptime_data)) => {
+        match (cpu_offset, cpu_data) {
+            (Some(cpu_offset), Ok(cpu_data)) => {
                 Self::generate_cpu_utilization_enhanced_metrics(
                     &cpu_offset,
                     &cpu_data,
-                    uptime_offset,
-                    uptime_data,
                     &aggr_handle,
                     self.get_dynamic_value_tags(),
                 );
             }
-            (_, _, _, _) => {
+            (_, _) => {
                 debug!("Could not find data to generate cpu utilization enhanced metrics");
             }
         }
@@ -791,14 +795,11 @@ impl Lambda {
 pub struct EnhancedMetricData {
     pub network_offset: Option<NetworkData>,
     pub cpu_offset: Option<CPUData>,
-    pub uptime_offset: Option<f64>,
 }
 
 impl PartialEq for EnhancedMetricData {
     fn eq(&self, other: &Self) -> bool {
-        self.network_offset == other.network_offset
-            && self.cpu_offset == other.cpu_offset
-            && self.uptime_offset == other.uptime_offset
+        self.network_offset == other.network_offset && self.cpu_offset == other.cpu_offset
     }
 }
 
@@ -1261,6 +1262,7 @@ mod tests {
             total_user_time_ms: 100.0,
             total_system_time_ms: 3.0,
             total_idle_time_ms: 20.0,
+            total_time_ms: 123.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
 
@@ -1271,6 +1273,7 @@ mod tests {
             total_user_time_ms: 200.0,
             total_system_time_ms: 56.0,
             total_idle_time_ms: 100.0,
+            total_time_ms: 356.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
 
@@ -1298,9 +1301,9 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 10.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
-        let uptime_offset = 1_891_100.0;
 
         let mut individual_cpu_idle_times_end = HashMap::new();
         individual_cpu_idle_times_end.insert("cpu0".to_string(), 570.0);
@@ -1309,15 +1312,13 @@ mod tests {
             total_user_time_ms: 200.0,
             total_system_time_ms: 170.0,
             total_idle_time_ms: 1130.0,
+            total_time_ms: 2600.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
-        let uptime_data = 1_891_900.0;
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
@@ -1413,7 +1414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cpu_utilization_with_negative_uptime() {
+    async fn test_cpu_utilization_with_negative_elapsed_time() {
         let (metrics_aggr, my_config) = setup();
         let _lambda = Lambda::new(metrics_aggr.clone(), my_config);
         let now: i64 = std::time::UNIX_EPOCH
@@ -1429,24 +1430,22 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 10.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_times.clone(),
         };
         let cpu_data = CPUData {
             total_user_time_ms: 100.0,
             total_system_time_ms: 20.0,
             total_idle_time_ms: 20.0,
+            total_time_ms: 500.0,
             individual_cpu_idle_times,
         };
 
-        // Negative uptime (end < offset) - should skip metrics
-        let uptime_offset = 1000.0;
-        let uptime_data = 500.0;
+        // Negative elapsed time (end < offset) - should skip metrics
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
@@ -1462,7 +1461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cpu_utilization_with_zero_uptime() {
+    async fn test_cpu_utilization_with_zero_elapsed_time() {
         let (metrics_aggr, my_config) = setup();
         let _lambda = Lambda::new(metrics_aggr.clone(), my_config);
         let now: i64 = std::time::UNIX_EPOCH
@@ -1478,24 +1477,22 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 10.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_times.clone(),
         };
         let cpu_data = CPUData {
             total_user_time_ms: 100.0,
             total_system_time_ms: 20.0,
             total_idle_time_ms: 20.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times,
         };
 
-        // Zero uptime - should skip metrics
-        let uptime_offset = 1000.0;
-        let uptime_data = 1000.0;
+        // Zero elapsed time - should skip metrics
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
@@ -1528,12 +1525,13 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 30.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
 
-        // Per-CPU idle times that exceed uptime but get clamped
-        // cpu0: 1010 - 10 = 1000 (exceeds uptime of 800, will be clamped to 800)
-        // cpu1: 1020 - 20 = 1000 (exceeds uptime of 800, will be clamped to 800)
+        // Per-CPU idle times that exceed the elapsed time per core but get clamped
+        // cpu0: 1010 - 10 = 1000 (exceeds elapsed time of 800, will be clamped to 800)
+        // cpu1: 1020 - 20 = 1000 (exceeds elapsed time of 800, will be clamped to 800)
         let mut individual_cpu_idle_times_end = HashMap::new();
         individual_cpu_idle_times_end.insert("cpu0".to_string(), 1010.0);
         individual_cpu_idle_times_end.insert("cpu1".to_string(), 1020.0);
@@ -1541,23 +1539,19 @@ mod tests {
             total_user_time_ms: 200.0,
             total_system_time_ms: 100.0,
             total_idle_time_ms: 2030.0, // delta = 2000
+            total_time_ms: 2600.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
-
-        let uptime_offset = 1_000_000.0;
-        let uptime_data = 1_000_800.0; // delta = 800
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
 
         // Metrics should be created with clamped idle times
-        // Both CPUs have idle time clamped to 800 (the uptime)
+        // Both CPUs have idle time clamped to 800 (the elapsed time per core)
         // cpu_max_utilization = ((800 - 800) / 800) * 100 = 0%
         // cpu_min_utilization = ((800 - 800) / 800) * 100 = 0%
         assert_sketch(
@@ -1577,7 +1571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cpu_utilization_with_idle_time_exceeding_uptime() {
+    async fn test_cpu_utilization_with_idle_time_exceeding_elapsed_time() {
         let (metrics_aggr, my_config) = setup();
         let _lambda = Lambda::new(metrics_aggr.clone(), my_config);
         let now: i64 = std::time::UNIX_EPOCH
@@ -1587,8 +1581,8 @@ mod tests {
             .try_into()
             .unwrap_or_default();
 
-        // This test simulates the bug scenario where per-CPU idle time > uptime
-        // The fix should clamp idle_time to [0, uptime] and produce valid metrics
+        // This test simulates the bug scenario where per-CPU idle time > elapsed time
+        // The fix should clamp idle_time to [0, elapsed time] and produce valid metrics
         let mut individual_cpu_idle_time_offsets = HashMap::new();
         individual_cpu_idle_time_offsets.insert("cpu0".to_string(), 10.0);
         individual_cpu_idle_time_offsets.insert("cpu1".to_string(), 20.0);
@@ -1596,12 +1590,13 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 30.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
 
-        // Per-CPU idle times that would exceed uptime without clamping
-        // cpu0: 1010 - 10 = 1000 (which equals uptime, ok)
-        // cpu1: 1050 - 20 = 1030 (which exceeds uptime of 1000, will be clamped)
+        // Per-CPU idle times that would exceed elapsed time without clamping
+        // cpu0: 1010 - 10 = 1000 (which equals elapsed time, ok)
+        // cpu1: 1050 - 20 = 1030 (which exceeds elapsed time of 1000, will be clamped)
         let mut individual_cpu_idle_times_end = HashMap::new();
         individual_cpu_idle_times_end.insert("cpu0".to_string(), 1010.0);
         individual_cpu_idle_times_end.insert("cpu1".to_string(), 1050.0);
@@ -1609,17 +1604,13 @@ mod tests {
             total_user_time_ms: 200.0,
             total_system_time_ms: 100.0,
             total_idle_time_ms: 1100.0, // delta = 1070, within tolerance for 2 cores
+            total_time_ms: 3000.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
-
-        let uptime_offset = 1_000_000.0;
-        let uptime_data = 1_001_000.0; // delta = 1000
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
@@ -1676,6 +1667,7 @@ mod tests {
             total_user_time_ms: 50.0,
             total_system_time_ms: 10.0,
             total_idle_time_ms: 1000.0,
+            total_time_ms: 1000.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
 
@@ -1686,17 +1678,13 @@ mod tests {
             total_user_time_ms: 100.0,
             total_system_time_ms: 20.0,
             total_idle_time_ms: 900.0,
+            total_time_ms: 1500.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
-
-        let uptime_offset = 1_000_000.0;
-        let uptime_data = 1_000_500.0; // delta = 500
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
@@ -1720,7 +1708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cpu_utilization_boundary_values() {
+    async fn test_cpu_utilization_skips_short_window() {
         let (metrics_aggr, my_config) = setup();
         let _lambda = Lambda::new(metrics_aggr.clone(), my_config);
         let now: i64 = std::time::UNIX_EPOCH
@@ -1730,7 +1718,6 @@ mod tests {
             .try_into()
             .unwrap_or_default();
 
-        // Test with very small uptime delta (edge case for fast invocations)
         let mut individual_cpu_idle_time_offsets = HashMap::new();
         individual_cpu_idle_time_offsets.insert("cpu0".to_string(), 0.0);
         individual_cpu_idle_time_offsets.insert("cpu1".to_string(), 0.0);
@@ -1738,47 +1725,105 @@ mod tests {
             total_user_time_ms: 0.0,
             total_system_time_ms: 0.0,
             total_idle_time_ms: 0.0,
+            total_time_ms: 0.0,
             individual_cpu_idle_times: individual_cpu_idle_time_offsets,
         };
 
-        // Small but valid uptime delta
+        // 40 ms elapsed per core, below the minimum window
         let mut individual_cpu_idle_times_end = HashMap::new();
-        individual_cpu_idle_times_end.insert("cpu0".to_string(), 0.5);
-        individual_cpu_idle_times_end.insert("cpu1".to_string(), 0.8);
+        individual_cpu_idle_times_end.insert("cpu0".to_string(), 10.0);
+        individual_cpu_idle_times_end.insert("cpu1".to_string(), 10.0);
         let cpu_data = CPUData {
-            total_user_time_ms: 0.2,
-            total_system_time_ms: 0.1,
-            total_idle_time_ms: 1.3,
+            total_user_time_ms: 50.0,
+            total_system_time_ms: 10.0,
+            total_idle_time_ms: 20.0,
+            total_time_ms: 80.0,
             individual_cpu_idle_times: individual_cpu_idle_times_end,
         };
-
-        let uptime_offset = 1_000_000.0;
-        let uptime_data = 1_000_001.0; // delta = 1.0 ms
 
         Lambda::generate_cpu_utilization_enhanced_metrics(
             &cpu_offset,
             &cpu_data,
-            uptime_offset,
-            uptime_data,
             &metrics_aggr,
             None,
         );
 
-        // Should produce valid metrics
-        // min_idle = 0.5, max_idle = 0.8
-        // max_util = (1.0 - 0.5) / 1.0 * 100 = 50%
-        // min_util = (1.0 - 0.8) / 1.0 * 100 = 20%
+        // Only the core count should be created
+        assert!(
+            metrics_aggr
+                .get_entry_by_id(
+                    constants::CPU_TOTAL_UTILIZATION_PCT_METRIC.into(),
+                    None,
+                    now
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_sketch(&metrics_aggr, constants::NUM_CORES_METRIC, 2.0, now).await;
+    }
+
+    #[tokio::test]
+    async fn test_cpu_utilization_with_freeze_between_snapshots() {
+        let (metrics_aggr, my_config) = setup();
+        let _lambda = Lambda::new(metrics_aggr.clone(), my_config);
+        let now: i64 = std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("unable to poll clock, unrecoverable")
+            .as_secs()
+            .try_into()
+            .unwrap_or_default();
+
+        // Snapshots from an idle invocation whose environment was frozen for about 9 seconds. Using
+        // /proc/uptime for elapsed time, this read as 87.75% utilization.
+        let mut individual_cpu_idle_time_offsets = HashMap::new();
+        individual_cpu_idle_time_offsets.insert("cpu0".to_string(), 2_859_790.0);
+        individual_cpu_idle_time_offsets.insert("cpu1".to_string(), 2_859_560.0);
+        let cpu_offset = CPUData {
+            total_user_time_ms: 0.0,
+            total_system_time_ms: 0.0,
+            total_idle_time_ms: 5_719_350.0,
+            total_time_ms: 5_744_020.0,
+            individual_cpu_idle_times: individual_cpu_idle_time_offsets,
+        };
+
+        let mut individual_cpu_idle_times_end = HashMap::new();
+        individual_cpu_idle_times_end.insert("cpu0".to_string(), 2_868_840.0);
+        individual_cpu_idle_times_end.insert("cpu1".to_string(), 2_868_600.0);
+        let cpu_data = CPUData {
+            total_user_time_ms: 0.0,
+            total_system_time_ms: 0.0,
+            total_idle_time_ms: 5_737_450.0,
+            total_time_ms: 5_762_150.0,
+            individual_cpu_idle_times: individual_cpu_idle_times_end,
+        };
+
+        Lambda::generate_cpu_utilization_enhanced_metrics(
+            &cpu_offset,
+            &cpu_data,
+            &metrics_aggr,
+            None,
+        );
+
+        // 18130 ms elapsed (9065 ms per core), 18100 ms idle (cpu0 9050 ms, cpu1 9040 ms)
+        assert_sketch(
+            &metrics_aggr,
+            constants::CPU_TOTAL_UTILIZATION_PCT_METRIC,
+            30.0 / 18_130.0 * 100.0,
+            now,
+        )
+        .await;
         assert_sketch(
             &metrics_aggr,
             constants::CPU_MAX_UTILIZATION_METRIC,
-            50.0,
+            25.0 / 9065.0 * 100.0,
             now,
         )
         .await;
         assert_sketch(
             &metrics_aggr,
             constants::CPU_MIN_UTILIZATION_METRIC,
-            20.0,
+            15.0 / 9065.0 * 100.0,
             now,
         )
         .await;
