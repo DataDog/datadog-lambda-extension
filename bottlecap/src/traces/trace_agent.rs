@@ -51,7 +51,9 @@ use libdd_common::http_common;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::trace_utils::{self};
 
-use crate::traces::stats_concentrator_service::StatsConcentratorHandle;
+use crate::traces::stats_concentrator_service::{
+    DEFAULT_PEER_TAG_KEYS, STATS_ELIGIBLE_SPAN_KINDS, StatsConcentratorHandle,
+};
 
 /// Default TCP port the trace agent listener binds to on 127.0.0.1.
 pub const TRACE_AGENT_PORT: usize = 8126;
@@ -770,6 +772,10 @@ impl TraceAgent {
                 // uses the local route.
                 "evp_proxy_allowed_headers": EVP_PROXY_ALLOWED_HEADERS,
                 "client_drop_p0s": false,
+                // Tracers that compute stats client-side read these, so their stats use the
+                // same span kinds and peer tags as the Datadog Agent and the extension.
+                "span_kinds_stats_computed": STATS_ELIGIBLE_SPAN_KINDS,
+                "peer_tags": DEFAULT_PEER_TAG_KEYS,
             }
         );
         (StatusCode::OK, response_json.to_string()).into_response()
@@ -1519,6 +1525,38 @@ mod tests {
         );
         let agent = build_test_agent().with_passthrough(passthrough);
         assert!(info_endpoints(agent).await.contains(&path.to_string()));
+    }
+
+    /// Tracers that compute stats client-side read `span_kinds_stats_computed` and
+    /// `peer_tags` from `/info`. Both must be string lists, like the Datadog Agent's.
+    #[tokio::test]
+    async fn info_advertises_stats_span_kinds_and_peer_tags() {
+        let response = TraceAgent::info(false).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("info body");
+        let info: serde_json::Value = serde_json::from_slice(&body).expect("info json");
+        let string_list = |field: &str| -> Vec<String> {
+            info[field]
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} is not a list"))
+                .iter()
+                .map(|v| v.as_str().expect("string entry").to_string())
+                .collect()
+        };
+
+        let mut span_kinds = string_list("span_kinds_stats_computed");
+        span_kinds.sort();
+        assert_eq!(span_kinds, ["client", "consumer", "producer", "server"]);
+
+        // Literals, not the production constant, so a missing key fails here.
+        let peer_tags = string_list("peer_tags");
+        for key in ["peer.service", "peer.hostname", "db.system", "out.host"] {
+            assert!(
+                peer_tags.iter().any(|t| t == key),
+                "missing {key} in {peer_tags:?}"
+            );
+        }
     }
 
     /// EVP paths without a route return 404 and are not buffered.
