@@ -68,7 +68,7 @@ use axum::{Router, http::StatusCode, routing::post};
 use bottlecap::{
     LAMBDA_RUNTIME_SLUG,
     config::{self, flush_strategy::FlushStrategy, log_level::LogLevel},
-    flushing::FlushingService,
+    flushing::{Deadline, FlushingService},
     lifecycle::{
         flush_control::FlushControl, invocation::processor_service::InvocationProcessorHandle,
     },
@@ -166,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
         metrics_flushers,
         metrics_aggregator_handle,
         None,
+        Arc::clone(&api_key_factory),
     ));
 
     let ingest_barrier = trace_agent.ingest_barrier();
@@ -343,9 +344,11 @@ async fn drain_and_flush(
     }
     // Flush regardless: whatever did reach the aggregators should still go out.
     let undelivered = if is_final {
-        flushing_service.flush_blocking_final().await
+        flushing_service
+            .flush_blocking_final(Deadline::Unbounded)
+            .await
     } else {
-        flushing_service.flush_blocking().await
+        flushing_service.flush_blocking(Deadline::Unbounded).await
     };
     barrier_failed || undelivered
 }

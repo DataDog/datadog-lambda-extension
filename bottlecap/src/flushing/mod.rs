@@ -7,8 +7,10 @@
 //! - Metrics (via `MetricsFlusher`)
 //! - Proxy requests (via `ProxyFlusher`)
 
+mod api_key;
 mod handles;
 mod service;
 
+pub use api_key::get_api_key;
 pub use handles::{FlushHandles, MetricsRetryBatch};
-pub use service::FlushingService;
+pub use service::{Deadline, FlushingService};
