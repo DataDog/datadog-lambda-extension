@@ -597,6 +597,8 @@ impl Lambda {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(
                 constants::MONITORING_INTERVAL,
             ));
+            // After a freeze, take one sample instead of one per missed 10 ms tick.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut monitoring_state_rx = enhanced_metrics_handle.get_monitoring_state_receiver();
             let mut is_active = *monitoring_state_rx.borrow();
 
