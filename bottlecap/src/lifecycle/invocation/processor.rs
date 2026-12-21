@@ -850,28 +850,28 @@ impl Processor {
 
     fn get_ctx_spans(context: Context) -> (Vec<Span>, usize) {
         let mut body_size = std::mem::size_of_val(&context.invocation_span);
-        let mut traces = vec![context.invocation_span.clone()];
+        let mut traces = vec![context.invocation_span];
 
-        if let Some(inferred_span) = &context.inferred.inferred_span {
-            body_size += std::mem::size_of_val(inferred_span);
-            traces.push(inferred_span.clone());
+        if let Some(inferred_span) = context.inferred.inferred_span {
+            body_size += std::mem::size_of_val(&inferred_span);
+            traces.push(inferred_span);
         }
 
-        if let Some(ws) = &context.inferred.wrapped_inferred_span {
-            body_size += std::mem::size_of_val(ws);
-            traces.push(ws.clone());
+        if let Some(ws) = context.inferred.wrapped_inferred_span {
+            body_size += std::mem::size_of_val(&ws);
+            traces.push(ws);
         }
 
         // SnapStart includes telemetry events from Init (Cold Start).
         // However, these Init events are from when the snapshot was created and
         // not when the lambda sandbox is actually created.
         // So, if we have a snapstart restore span, use it instead of cold start span.
-        if let Some(snapstart_restore_span) = &context.snapstart_restore_span {
-            body_size += std::mem::size_of_val(snapstart_restore_span);
-            traces.push(snapstart_restore_span.clone());
-        } else if let Some(cold_start_span) = &context.cold_start_span {
-            body_size += std::mem::size_of_val(cold_start_span);
-            traces.push(cold_start_span.clone());
+        if let Some(snapstart_restore_span) = context.snapstart_restore_span {
+            body_size += std::mem::size_of_val(&snapstart_restore_span);
+            traces.push(snapstart_restore_span);
+        } else if let Some(cold_start_span) = context.cold_start_span {
+            body_size += std::mem::size_of_val(&cold_start_span);
+            traces.push(cold_start_span);
         }
 
         (traces, body_size)
