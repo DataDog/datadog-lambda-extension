@@ -834,7 +834,7 @@ dependencies = [
 [[package]]
 name = "datadog-agent-config"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 dependencies = [
  "datadog-opentelemetry",
  "dogstatsd",
@@ -852,12 +852,12 @@ dependencies = [
 [[package]]
 name = "datadog-agent-trace-sampler"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 
 [[package]]
 name = "datadog-fips"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-rs",
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "datadog-mock-intake"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 dependencies = [
  "bytes",
  "flate2",
@@ -953,7 +953,7 @@ dependencies = [
 [[package]]
 name = "datadog-serverless-logging"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 dependencies = [
  "tracing-subscriber",
 ]
@@ -1058,13 +1058,14 @@ dependencies = [
 [[package]]
 name = "dogstatsd"
 version = "0.1.0"
-source = "git+https://github.com/DataDog/serverless-components?rev=3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d#3ceb4b8bdcceb8eeeb08af7d966aa1fa4440727d"
+source = "git+https://github.com/DataDog/serverless-components?rev=fa618c1fb8d59c590f8cdec3417bfacc8ea60a48#fa618c1fb8d59c590f8cdec3417bfacc8ea60a48"
 dependencies = [
  "datadog-protos",
  "ddsketch",
  "derive_more",
  "fnv",
  "hashbrown 0.15.5",
+ "libdd-trace-normalization",
  "protobuf",
  "regex",
  "reqwest",

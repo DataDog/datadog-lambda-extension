@@ -1223,7 +1223,7 @@ fn custom_metrics_drop_tag_keys(entries: &[String]) -> Vec<String> {
         .iter()
         .map(|e| e.split(':').next().unwrap_or_default().trim().to_string())
         .filter(|k| !k.is_empty())
-        .partition(|k| normalize_tag_key(k).next().is_some());
+        .partition(|k| !normalize_tag_key(k).is_empty());
     if !unmatchable.is_empty() {
         warn!(
             "DD_LAMBDA_CUSTOM_METRICS_DROP_TAGS entries {unmatchable:?} normalize to an empty tag key and match nothing"
