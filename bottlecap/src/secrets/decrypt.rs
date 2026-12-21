@@ -171,6 +171,10 @@ fn aws_error_type(body: &str) -> String {
 /// direct, or through VPC endpoints that also present public certs). `skip_ssl_validation` is
 /// deliberately not applied here either — we do not disable certificate validation on the calls
 /// that fetch credentials and secrets.
+///
+/// Every request has a timeout, so an endpoint that never answers (no VPC route to Secrets
+/// Manager, a hung `SnapStart` credentials endpoint) fails the lookup instead of hanging it, and
+/// with it every flush that waits for the API key.
 fn build_direct_aws_client() -> Option<Client> {
     let builder = match create_reqwest_client_builder() {
         Ok(builder) => builder,
@@ -180,7 +184,7 @@ fn build_direct_aws_client() -> Option<Client> {
         }
     };
 
-    match builder.build() {
+    match builder.timeout(AWS_REQUEST_TIMEOUT).build() {
         Ok(client) => Some(client),
         Err(err) => {
             error!("Error creating reqwest client: {}", err);
@@ -189,13 +193,8 @@ fn build_direct_aws_client() -> Option<Client> {
     }
 }
 
-/// Bounds the `SnapStart` credentials fetch and each individual secret fetch in
-/// `resolve_additional_endpoints_secrets`. Neither `build_direct_aws_client()`'s client nor the
-/// underlying `request()` helper has a request timeout, so an unreachable endpoint (e.g. no VPC
-/// route to Secrets Manager, or to the `SnapStart` container-credentials endpoint) would
-/// otherwise hang extension init indefinitely instead of falling back to the plaintext config as
-/// documented.
-const ADDITIONAL_ENDPOINTS_SECRET_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for each request of [`build_direct_aws_client`]'s client.
+const AWS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether `config` sets any `DD_*_ADDITIONAL_ENDPOINTS_SECRET_ARN`, so that
 /// [`resolve_additional_endpoints_secrets`] has secrets to fetch.
@@ -226,14 +225,7 @@ pub async fn resolve_additional_endpoints_secrets(
         error!("Could not build AWS client, skipping additional-endpoints secret resolution");
         return;
     };
-    // Normally just reads env vars, but under SnapStart it fetches short-lived credentials from
-    // the container-credentials endpoint over HTTP, which has no request timeout of its own.
-    let Ok(Some(aws_credentials)) = tokio::time::timeout(
-        ADDITIONAL_ENDPOINTS_SECRET_FETCH_TIMEOUT,
-        get_aws_credentials(&client),
-    )
-    .await
-    else {
+    let Some(aws_credentials) = get_aws_credentials(&client).await else {
         error!("Could not get AWS credentials, skipping additional-endpoints secret resolution");
         return;
     };
@@ -286,26 +278,16 @@ async fn fetch_additional_endpoints<T: serde::de::DeserializeOwned>(
         return None;
     }
 
-    let Ok(result) = tokio::time::timeout(
-        ADDITIONAL_ENDPOINTS_SECRET_FETCH_TIMEOUT,
-        decrypt_aws_sm(
-            client,
-            secret_arn.to_string(),
-            Arc::clone(aws_config),
-            aws_credentials,
-        ),
+    // Any error, including a timeout, is dropped rather than logged, to keep anything from the
+    // Secrets Manager response out of the logs.
+    let Ok(blob) = decrypt_aws_sm(
+        client,
+        secret_arn.to_string(),
+        Arc::clone(aws_config),
+        aws_credentials,
     )
     .await
     else {
-        error!(
-            "Timed out fetching secret from {env_var} after {ADDITIONAL_ENDPOINTS_SECRET_FETCH_TIMEOUT:?}, falling back to plaintext config"
-        );
-        return None;
-    };
-
-    // Any error is dropped rather than logged, to keep anything from the Secrets Manager response
-    // out of the logs.
-    let Ok(blob) = result else {
         error!("Failed to fetch secret from {env_var}");
         return None;
     };

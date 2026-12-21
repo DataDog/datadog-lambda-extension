@@ -26,7 +26,7 @@ a test whose expected behavior is a design choice, not a plain bug.
 | `tests/fixtures/` | The shared corpus for benches and these tests (see its `README.md`). Each test crate declares `mod fixtures;`. |
 | `tests/lifecycle_contract_test.rs` | Shutdown and `/next` contracts. |
 | `tests/enhanced_metrics_contract_test.rs` | Which enhanced metrics reach the intake, for example the OOM metric for an invocation at the memory limit. |
-| `tests/fault_injection_test.rs` | Intake faults: a 503 storm, an oversized trace, a response cut off mid-body. |
+| `tests/fault_injection_test.rs` | Intake faults: a 503 storm, an oversized trace, a response cut off mid-body. Also an AWS credentials endpoint that never answers the API key lookup. |
 | `tests/config_robustness_test.rs` | Wrong-typed config values. |
 | `tests/port_conflict_test.rs` | Another process holds port 8124 or 8126. |
 | `tests/proxy_tls_test.rs` | `DD_PROXY_HTTPS` + `DD_TLS_CERT_FILE`: a trace and metrics reach a private-CA HTTPS intake through a CONNECT proxy (a TLS front over `FaultIntake`, a CONNECT proxy that only tunnels to it); with `DD_SKIP_SSL_VALIDATION`, metrics reach it without the CA and an unloadable cert file is ignored. |
