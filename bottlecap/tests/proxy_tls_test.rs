@@ -10,8 +10,11 @@
 )]
 
 //! With `DD_PROXY_HTTPS` set to a CONNECT proxy and `DD_TLS_CERT_FILE` holding the CA
-//! that signed the intake's certificate, a trace reaches the intake through the tunnel.
-//! The handshake inside the tunnel must trust that CA, as a TLS-intercepting proxy requires.
+//! that signed the intake's certificate, a trace and metrics reach the intake through the
+//! tunnel. The handshake inside the tunnel must trust that CA, as a TLS-intercepting proxy
+//! requires. Traces use the trace agent's client and metrics the shared reqwest client, so
+//! both TLS paths are covered. With `DD_SKIP_SSL_VALIDATION`, metrics reach an intake whose
+//! certificate no trusted root signed. CI also runs these tests with the `fips` feature.
 
 mod fixtures;
 #[path = "common/harness.rs"]
@@ -26,6 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const TRACES_PATH: &str = "/api/v0.2/traces";
+const SKETCHES_PATH: &str = "/api/beta/sketches";
 
 // Test PKI shared with `src/http.rs`: a private CA that is in no public root store, and a
 // `localhost` leaf it signed. See the comment on these constants there to regenerate.
@@ -66,18 +70,18 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
 -----END PRIVATE KEY-----
 ";
 
+/// Install the same provider as the extension before the harness builds its clients.
+fn install_crypto_provider() {
+    // A second install returns an error in FIPS mode; the provider is already installed.
+    let _ = bottlecap::fips::prepare_client_provider();
+}
+
 /// An HTTPS endpoint presenting the private-CA leaf for `localhost`. It decrypts and
 /// relays to `intake`, the plain-HTTP fault intake, which records and decodes the
 /// requests. Returns the port and the first request line of every connection, read after
 /// the TLS handshake, so a test can check the request target the client serialized
 /// inside the tunnel.
 async fn tls_front(intake: SocketAddr) -> (u16, Arc<Mutex<Vec<String>>>) {
-    // Keep in sync with `traces::http_client::ensure_crypto_provider_initialized`, which is `pub(crate)`.
-    #[cfg(feature = "fips")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(not(feature = "fips"))]
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = rustls_pemfile::certs(&mut BufReader::new(SERVER_CERT_PEM.as_bytes()))
         .collect::<Result<Vec<_>, _>>()
         .expect("parse server cert");
@@ -203,12 +207,14 @@ async fn connect_proxy(allowed_port: u16) -> ConnectProxy {
     ConnectProxy { port, targets }
 }
 
-/// A trace flushed at the end of an invocation reaches an HTTPS intake whose certificate a
-/// private CA signed, through `DD_PROXY_HTTPS`, when `DD_TLS_CERT_FILE` names that CA.
+/// A trace and metrics flushed at the end of an invocation reach an HTTPS intake whose
+/// certificate a private CA signed, through `DD_PROXY_HTTPS`, when `DD_TLS_CERT_FILE` names
+/// that CA.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(bottlecap_ports)]
-async fn trace_reaches_private_ca_intake_through_connect_proxy() {
+async fn trace_and_metrics_reach_private_ca_intake_through_connect_proxy() {
     const TRACE_ID: u64 = 7;
+    install_crypto_provider();
     let s = Scenario::start(FaultMode::Ok).await;
     let (front, request_lines) = tls_front(s.intake.addr).await;
     let proxy = connect_proxy(front).await;
@@ -219,6 +225,8 @@ async fn trace_reaches_private_ca_intake_through_connect_proxy() {
     let mut bc = s
         .bottlecap()
         .env("DD_APM_DD_URL", &format!("https://localhost:{front}"))
+        .env("DD_DD_URL", &format!("https://localhost:{front}"))
+        .env("DD_URL", &format!("https://localhost:{front}"))
         .env(
             "DD_PROXY_HTTPS",
             &format!("http://127.0.0.1:{}", proxy.port),
@@ -255,6 +263,19 @@ async fn trace_reaches_private_ca_intake_through_connect_proxy() {
             deadline,
         )
         .await;
+    let metrics_delivered = s
+        .intake
+        .wait_for(
+            1,
+            |r| {
+                r.path.contains(SKETCHES_PATH)
+                    && r.api_key() == Some(TEST_API_KEY)
+                    && r.metric_names()
+                        .is_ok_and(|names| names.iter().any(|n| n == INVOCATIONS_METRIC))
+            },
+            deadline,
+        )
+        .await;
     let released = s.api.wait_for_next_calls(2, deadline).await;
     let targets = proxy.targets.lock().unwrap().clone();
     let request_lines = request_lines.lock().unwrap().clone();
@@ -286,8 +307,98 @@ async fn trace_reaches_private_ca_intake_through_connect_proxy() {
         bc.log_tail(40)
     );
     assert!(
+        metrics_delivered,
+        "{INVOCATIONS_METRIC} did not reach the private-CA intake through the proxy. CONNECTs: {targets:?}\nIntake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+    // Only connections through the TLS front are recorded, so this shows the metrics went
+    // over the private-CA handshake and not to a plain-HTTP intake.
+    assert!(
+        request_lines.iter().any(|l| l.contains(SKETCHES_PATH)),
+        "no metrics request line was seen inside the tunnel. Lines: {request_lines:?}"
+    );
+    assert!(
         targets.contains(&format!("localhost:{front}")),
         "the trace did not go through the proxy. CONNECTs: {targets:?}"
+    );
+    assert!(
+        released,
+        "/next was not called by the invoke deadline. {}",
+        bc.log_tail(40)
+    );
+}
+
+/// With `DD_SKIP_SSL_VALIDATION`, metrics reach an HTTPS intake whose certificate no trusted
+/// root signed, and `DD_TLS_CERT_FILE` is not read. The cert file is valid PEM holding
+/// invalid DER: loading it would fail the client build and fall back to a client that
+/// validates certificates, which rejects the intake.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn metrics_reach_untrusted_intake_with_skip_ssl_validation() {
+    install_crypto_provider();
+    let s = Scenario::start(FaultMode::Ok).await;
+    let (front, request_lines) = tls_front(s.intake.addr).await;
+    // The harness points DD_PROXY_HTTPS at a closed port so https never reaches the network;
+    // this proxy tunnels only to the front.
+    let proxy = connect_proxy(front).await;
+    let cert_dir = tempfile::tempdir().expect("tempdir");
+    let bad_cert_path = cert_dir.path().join("bad.pem");
+    std::fs::write(
+        &bad_cert_path,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write bad cert");
+
+    let mut bc = s
+        .bottlecap()
+        .env("DD_DD_URL", &format!("https://localhost:{front}"))
+        .env("DD_URL", &format!("https://localhost:{front}"))
+        .env(
+            "DD_PROXY_HTTPS",
+            &format!("http://127.0.0.1:{}", proxy.port),
+        )
+        .env("DD_SKIP_SSL_VALIDATION", "true")
+        .env(
+            "DD_TLS_CERT_FILE",
+            bad_cert_path.to_str().expect("utf8 path"),
+        )
+        .spawn();
+    let deadline = s
+        .invoke("req-1", secs(10), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-1", true).await.unwrap();
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+
+    let metrics_delivered = s
+        .intake
+        .wait_for(
+            1,
+            |r| {
+                r.path.contains(SKETCHES_PATH)
+                    && r.api_key() == Some(TEST_API_KEY)
+                    && r.metric_names()
+                        .is_ok_and(|names| names.iter().any(|n| n == INVOCATIONS_METRIC))
+            },
+            deadline,
+        )
+        .await;
+    let released = s.api.wait_for_next_calls(2, deadline).await;
+    let request_lines = request_lines.lock().unwrap().clone();
+    s.shutdown_cleanly(&mut bc).await;
+
+    assert!(
+        metrics_delivered,
+        "{INVOCATIONS_METRIC} did not reach the untrusted intake. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+    // Only connections through the TLS front are recorded, so this shows the metrics went
+    // over a handshake with the untrusted certificate.
+    assert!(
+        request_lines.iter().any(|l| l.contains(SKETCHES_PATH)),
+        "no metrics request line was seen after the TLS handshake. Lines: {request_lines:?}"
     );
     assert!(
         released,

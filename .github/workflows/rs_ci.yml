@@ -156,6 +156,16 @@ jobs:
       - name: Test the mock-intake binary
         working-directory: bottlecap
         run: cargo nextest run --features mock-intake --bin mock-intake
+      # The FIPS build sets TLS options through a different path, so run the HTTP client
+      # tests (private CA, tls_cert_file, skip_ssl_validation) against it too.
+      - name: Test the HTTP client with the fips feature
+        working-directory: bottlecap
+        run: cargo nextest run --lib --no-default-features --features fips 'http::'
+      # Runs the real FIPS binary, so it also checks that startup installs the crypto
+      # provider before building the client and that the flushers use that client.
+      - name: Test the private-CA proxy path with the fips feature
+        working-directory: bottlecap
+        run: cargo nextest run --no-default-features --features fips --test proxy_tls_test
 
   format:
     name: Format

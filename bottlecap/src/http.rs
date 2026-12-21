@@ -6,7 +6,9 @@ use axum::{
 };
 use bytes::Bytes;
 use core::time::Duration;
-use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
+use datadog_fips::reqwest_adapter::{
+    CertificateDer, TlsOptions, create_reqwest_client_builder_with_tls,
+};
 use std::sync::Arc;
 use std::{collections::HashMap, error::Error, fs::File, io::BufReader};
 use tracing::{debug, error, warn};
@@ -14,7 +16,7 @@ use tracing::{debug, error, warn};
 #[must_use]
 pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
     build_client_or_fallback(config, true).unwrap_or_else(|e| {
-        error!("Unable to build an HTTP client: {e}, using the defaults");
+        error!("HTTP | Unable to build an HTTP client: {e}, using the defaults");
         reqwest::Client::new()
     })
 }
@@ -25,7 +27,7 @@ pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
 #[must_use]
 pub fn get_client_without_redirects(config: &Arc<config::Config>) -> Option<reqwest::Client> {
     build_client_or_fallback(config, false)
-        .inspect_err(|e| error!("Unable to build an HTTP client without redirects: {e}"))
+        .inspect_err(|e| error!("HTTP | Unable to build an HTTP client without redirects: {e}"))
         .ok()
 }
 
@@ -35,7 +37,7 @@ fn build_client_or_fallback(
     follow_redirects: bool,
 ) -> Result<reqwest::Client, Box<dyn Error>> {
     build_client(config, follow_redirects, true).or_else(|e| {
-        error!("Unable to parse proxy configuration: {e}, no proxy will be used");
+        error!("HTTP | Unable to parse proxy configuration: {e}, no proxy will be used");
         build_client(config, follow_redirects, false)
     })
 }
@@ -45,15 +47,51 @@ fn build_client(
     follow_redirects: bool,
     use_proxy: bool,
 ) -> Result<reqwest::Client, Box<dyn Error>> {
-    let mut client = create_reqwest_client_builder()?
+    // TLS settings go through the adapter: the FIPS build ignores reqwest's own TLS setters.
+    let mut tls_options = TlsOptions::default();
+    tls_options.danger_accept_invalid_certs = config.skip_ssl_validation;
+
+    if config.skip_ssl_validation && config.tls_cert_file.is_some() {
+        debug!(
+            "HTTP | skip_ssl_validation=true overrides tls_cert_file={:?}, custom certificate will be ignored",
+            config.tls_cert_file
+        );
+    }
+
+    // Load custom TLS certificate if configured. Both TLS backends parse extra root certs
+    // before checking the skip flag, so a bad file would still fail the build under skip.
+    if let Some(cert_path) = config
+        .tls_cert_file
+        .as_ref()
+        .filter(|_| !config.skip_ssl_validation)
+    {
+        match load_custom_cert(cert_path) {
+            Ok(certs) => {
+                debug!(
+                    "HTTP | Added {} root certificate(s) from {}",
+                    certs.len(),
+                    cert_path
+                );
+                tls_options.extra_root_certs = certs;
+            }
+            Err(e) => {
+                error!(
+                    "Failed to load TLS certificate from {}: {}, continuing without custom cert",
+                    cert_path, e
+                );
+            }
+        }
+    }
+
+    let mut client = create_reqwest_client_builder_with_tls(&tls_options)
+        .map_err(|e| e as Box<dyn Error>)?
         .timeout(Duration::from_secs(config.flush_timeout))
         // Disable connection pooling to avoid stale connections after Lambda freeze/resume.
         // The execution environment can be frozen for seconds to minutes between invocations;
         // pooled connections become stale during this time and fail on reuse, surfacing as
         // "Max retries exceeded" in the trace proxy / metrics / logs flushers. Mirrors the
         // pattern in `traces/http_client.rs` and libdatadog's `new_client_periodic`.
-        .pool_max_idle_per_host(0)
-        .danger_accept_invalid_certs(config.skip_ssl_validation);
+        .pool_max_idle_per_host(0);
     if !follow_redirects {
         client = client.redirect(reqwest::redirect::Policy::none());
     }
@@ -75,35 +113,6 @@ fn build_client(
             .http2_keep_alive_timeout(Duration::from_secs(1000));
     }
 
-    if config.skip_ssl_validation && config.tls_cert_file.is_some() {
-        debug!(
-            "HTTP | skip_ssl_validation=true overrides tls_cert_file={:?}, custom certificate will be ignored",
-            config.tls_cert_file
-        );
-    }
-
-    // Load custom TLS certificate if configured
-    if let Some(cert_path) = &config.tls_cert_file {
-        match load_custom_cert(cert_path) {
-            Ok(certs) => {
-                let cert_count = certs.len();
-                for cert in certs {
-                    client = client.add_root_certificate(cert);
-                }
-                debug!(
-                    "HTTP | Added {} root certificate(s) from {}",
-                    cert_count, cert_path
-                );
-            }
-            Err(e) => {
-                error!(
-                    "Failed to load TLS certificate from {}: {}, continuing without custom cert",
-                    cert_path, e
-                );
-            }
-        }
-    }
-
     // This covers DD_PROXY_HTTPS and HTTPS_PROXY
     if let Some(https_uri) = config.proxy_https.as_ref().filter(|_| use_proxy) {
         let proxy = reqwest::Proxy::https(https_uri.clone())?;
@@ -113,7 +122,7 @@ fn build_client(
     }
 }
 
-fn load_custom_cert(cert_path: &str) -> Result<Vec<reqwest::Certificate>, Box<dyn Error>> {
+fn load_custom_cert(cert_path: &str) -> Result<Vec<CertificateDer<'static>>, Box<dyn Error>> {
     let file = File::open(cert_path)?;
     let mut reader = BufReader::new(file);
 
@@ -123,12 +132,7 @@ fn load_custom_cert(cert_path: &str) -> Result<Vec<reqwest::Certificate>, Box<dy
     if certs.is_empty() {
         return Err("No certificates found in file".into());
     }
-
-    // Convert all certificates found in the file
-    certs
-        .into_iter()
-        .map(|cert| reqwest::Certificate::from_der(&cert).map_err(Into::into))
-        .collect()
+    Ok(certs)
 }
 
 pub async fn handler_not_found() -> Response {
@@ -230,12 +234,6 @@ mod tests {
         port
     }
 
-    /// Verifies that the shared reqwest client does not pool idle connections:
-    /// two sequential requests to the same host must result in two distinct
-    /// TCP connections at the server. This guards against regression of
-    /// [issue #1092](https://github.com/DataDog/datadog-lambda-extension/issues/1092):
-    /// pooled connections go stale across Lambda freeze/resume and surface as
-    /// "Max retries exceeded" errors on the proxy / metrics / logs flushers.
     #[tokio::test]
     async fn bad_proxy_falls_back_to_client_with_timeout() {
         // Accepts connections and never answers.
@@ -265,8 +263,16 @@ mod tests {
         }
     }
 
+    /// Verifies that the shared reqwest client does not pool idle connections:
+    /// two sequential requests to the same host must result in two distinct
+    /// TCP connections at the server. This guards against regression of
+    /// [issue #1092](https://github.com/DataDog/datadog-lambda-extension/issues/1092):
+    /// pooled connections go stale across Lambda freeze/resume and surface as
+    /// "Max retries exceeded" errors on the proxy / metrics / logs flushers.
     #[tokio::test]
     async fn shared_client_does_not_pool_connections() {
+        // The FIPS adapter needs a provider even for plain HTTP clients.
+        crate::traces::http_client::ensure_crypto_provider_initialized();
         let counter = Arc::new(AtomicUsize::new(0));
         let port = spawn_keepalive_server(counter.clone()).await;
 
@@ -485,6 +491,32 @@ DRcBieGuXITNk7Pr06AKMn5TzGX8bkuj1L9lh62oZlB+VmSq9F2k/0SI
             .send()
             .await
             .expect("request should succeed when skip_ssl_validation is set");
+        assert_eq!(resp.status(), 200);
+    }
+
+    /// With `skip_ssl_validation`, `tls_cert_file` is not read. The file is valid PEM
+    /// but holds invalid DER, which fails the client build if it is loaded. That
+    /// failure falls back to a client that validates certs and rejects the server.
+    #[tokio::test]
+    async fn skip_ssl_validation_ignores_unloadable_tls_cert_file() {
+        let port = spawn_tls_server().await;
+        let mut bad_cert = NamedTempFile::new().expect("temp file");
+        bad_cert
+            .write_all(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+            .expect("write bad cert");
+        let cfg = config::Config {
+            http_protocol: Some("http1".to_string()),
+            flush_timeout: 5,
+            skip_ssl_validation: true,
+            tls_cert_file: Some(bad_cert.path().to_str().expect("path utf8").to_string()),
+            ..config::Config::default()
+        };
+        let client = get_client(&Arc::new(cfg));
+        let resp = client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .expect("request should succeed when skip_ssl_validation ignores tls_cert_file");
         assert_eq!(resp.status(), 200);
     }
 

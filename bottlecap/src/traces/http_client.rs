@@ -212,22 +212,16 @@ impl SleepCapability for HttpClient {
     }
 }
 
-/// Installs the process-default rustls `CryptoProvider` for this build: aws-lc-rs
-/// under `fips`, ring otherwise. Idempotent. Called before building TLS configs with
-/// custom roots or `NoVerifier`, and by unit tests that build rustls configs.
+/// Installs [`crate::fips::client_provider`] as the process-default rustls
+/// `CryptoProvider` unless one is already installed. Idempotent. Called before building
+/// any trace client, so libdatadog's default connector does not install ring first, and
+/// by unit tests that build rustls configs.
 pub(crate) fn ensure_crypto_provider_initialized() {
     static INIT_CRYPTO_PROVIDER: LazyLock<()> = LazyLock::new(|| {
-        // FIPS builds use the FIPS-validated aws-lc-rs provider, non-FIPS
-        // builds use ring (the libdatadog default). Pick based on the bottlecap
-        // `fips` feature so we never pull both crypto backends into the binary.
-        #[cfg(feature = "fips")]
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        // ring is deprecated in rustls 0.23.48 (no post-quantum), but is the intended non-FIPS provider.
-        #[cfg(not(feature = "fips"))]
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-
-        if let Err(_already_installed) = provider.install_default() {
+        if rustls::crypto::CryptoProvider::get_default().is_some() {
+            return;
+        }
+        if let Err(_already_installed) = crate::fips::client_provider().install_default() {
             debug!(
                 "HTTP_CLIENT | Default CryptoProvider already installed, using existing provider"
             );
@@ -367,10 +361,10 @@ fn create_client_with_public_roots(
         );
     }
 
+    ensure_crypto_provider_initialized();
+
     // Create the base connector with optional custom TLS config
     let (connector, tunnel_tls) = if skip_ssl_validation {
-        ensure_crypto_provider_initialized();
-
         let tls_config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
@@ -389,9 +383,6 @@ fn create_client_with_public_roots(
             Some(TlsConnector::from(Arc::new(tls_config))),
         )
     } else if let Some(ca_cert_path) = tls_cert_file {
-        // Ensure crypto provider is initialized before creating TLS config
-        ensure_crypto_provider_initialized();
-
         // Load the custom certificate
         let cert_file = File::open(ca_cert_path)?;
         let mut reader = BufReader::new(cert_file);

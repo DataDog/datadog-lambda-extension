@@ -52,11 +52,14 @@ hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hex = { version = "0.4", default-features = false, features = ["std"] }
 base64 = { version = "0.22", default-features = false }
-rustls = { version = "0.23.46", default-features = false }
+# 0.23.48 is the first release whose aws-lc-rs default key exchange list puts
+# X25519MLKEM768 first without the prefer-post-quantum feature.
+rustls = { version = "0.23.48", default-features = false }
 # Constrain the transitive FIPS crypto backend to NIST CMVP-certified
 # AWS-LC-FIPS 4.x (certificates #5595 dynamic, #5596 static; see
 # aws/aws-lc#3830). Matches datadog-fips; re-check CMVP coverage before
-# raising this bound. See deny.toml.
+# raising this bound. See deny.toml. The lockfile is shared, so this bound
+# also pins aws-lc-rs for the standard build's TLS provider.
 aws-lc-rs = { version = ">=1.18, <1.20", default-features = false, optional = true }
 # Transitive via rustls. Pinned to >=0.103.16 so cargo deny passes (RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104, RUSTSEC-2026-0382).
 rustls-webpki = { version = "0.103.16", default-features = false }
@@ -104,15 +107,15 @@ libdd-trace-normalization = "4.3.1"
 libdd-trace-obfuscation = { version = "12.0.0", default-features = false }
 libdd-trace-stats = { version = "13.0.0", default-features = false }
 datadog-opentelemetry = { version = "0.7.0", default-features = false, features = ["_unstable_propagation"] }
-dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", default-features = false }
-datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", default-features = false }
-datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", default-features = false }
-datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", default-features = false }
-datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", default-features = false }
+dogstatsd = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", default-features = false }
+datadog-fips = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", default-features = false }
+datadog-agent-config = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", default-features = false }
+datadog-agent-trace-sampler = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", default-features = false }
+datadog-serverless-logging = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", default-features = false }
 # Shared mock APM intake crate from serverless-components, linked only by the
 # standalone mock-intake binary behind the `mock-intake` feature. The APM /
 # DSM integration tests consume it as an ungated dev-dependency below.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84", optional = true }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206", optional = true }
 libddwaf = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["serde"] }
 # Enables the crypto provider libddwaf-sys needs to download prebuilt WAF binaries.
 libddwaf-sys = { version = "2.1.0", git = "https://github.com/DataDog/libddwaf-rust", rev = "bbada5255bf8e9105c06b03ce6d5d63a7c337e2a", default-features = false, features = ["aws-lc-rs"] }
@@ -128,7 +131,7 @@ tempfile = "3.20"
 protobuf = { version = "3.7", default-features = false }
 # Shared mock APM intake for the APM / DSM integration tests. Ungated so the
 # tests run in every feature set.
-datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "8e5c3d901ef54a8f95de17c7059ad188d61bab84" }
+datadog-mock-intake = { git = "https://github.com/DataDog/serverless-components", rev = "dcc77232ca090d502805ad40be1223bb47ec6206" }
 
 [build-dependencies]
 # No external dependencies needed for the build script
@@ -182,6 +185,11 @@ default = [
     # top via add_root_certificate in src/http.rs). FIPS builds keep native-roots
     # (see the `fips` feature) and are unaffected.
     "reqwest/rustls-tls-webpki-roots",
+    # aws-lc-rs is the TLS provider, installed by fips::prepare_client_provider.
+    # Its default key exchange list puts X25519MLKEM768 first. ring has no
+    # ML-KEM; it stays linked through reqwest, datadog-fips/default and
+    # libdd-common/https.
+    "rustls/aws_lc_rs",
     "datadog-fips/default",
     "datadog-agent-config/https",
     "libdd-common/https",
