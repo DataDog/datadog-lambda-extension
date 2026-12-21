@@ -57,9 +57,9 @@ pub struct MessageAttribute {
 }
 
 impl Trigger for SnsRecord {
-    fn new(payload: Value) -> Option<Self> {
+    fn new(payload: &Value) -> Option<Self> {
         match payload.get("Records").and_then(Value::as_array) {
-            Some(records) => match serde_json::from_value::<SnsRecord>(records[0].clone()) {
+            Some(records) => match SnsRecord::deserialize(&records[0]) {
                 Ok(record) => Some(record),
                 Err(e) => {
                     debug!("Failed to deserialize SNS Record: {e}");
@@ -212,7 +212,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = SnsRecord::new(payload).expect("Failed to deserialize into SnsRecord");
+        let result = SnsRecord::new(&payload).expect("Failed to deserialize into SnsRecord");
 
         let message_attributes = HashMap::<String, MessageAttribute>::from([
             ("_datadog".to_string(), MessageAttribute {
@@ -259,7 +259,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -285,7 +285,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let tags = event.get_tags();
 
         let expected = HashMap::from([(
@@ -300,7 +300,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:sns:sa-east-1:425362996713:serverlessTracingTopicPy"
@@ -311,7 +311,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -333,7 +333,7 @@ mod tests {
     fn test_get_carrier_from_binary_value() {
         let json = read_json_file("sns_event_binary.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -356,7 +356,7 @@ mod tests {
         let json = read_json_file("eventbridge_sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         println!("{payload:?}");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -384,7 +384,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -435,7 +435,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("sns_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SnsRecord::new(payload).expect("Failed to deserialize SnsRecord");
+        let event = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
@@ -496,7 +496,7 @@ mod tests {
         second["Sns"]["Message"] = Value::from("world!"); // 6 bytes
         payload["Records"] = Value::from(vec![first, second]);
 
-        let trigger = SnsRecord::new(payload.clone()).expect("Failed to deserialize SnsRecord");
+        let trigger = SnsRecord::new(&payload).expect("Failed to deserialize SnsRecord");
         let checkpoints = trigger.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 2);

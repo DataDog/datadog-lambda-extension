@@ -67,13 +67,13 @@ impl AttributeValue {
 }
 
 impl Trigger for DynamoDbRecord {
-    fn new(payload: Value) -> Option<Self>
+    fn new(payload: &Value) -> Option<Self>
     where
         Self: Sized,
     {
         let records = payload.get("Records").and_then(Value::as_array);
         match records {
-            Some(records) => match serde_json::from_value::<DynamoDbRecord>(records[0].clone()) {
+            Some(records) => match DynamoDbRecord::deserialize(&records[0]) {
                 Ok(event) => Some(event),
                 Err(e) => {
                     debug!("Failed to deserialize DynamoDB Record: {e}");
@@ -243,7 +243,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = DynamoDbRecord::new(payload).expect("Failed to deserialize into Record");
+        let result = DynamoDbRecord::new(&payload).expect("Failed to deserialize into Record");
 
         let mut expected_keys = HashMap::new();
         expected_keys.insert("Id".to_string(), AttributeValue::N("101".to_string()));
@@ -285,7 +285,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -316,7 +316,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
         let tags = event.get_tags();
 
         let expected = HashMap::from([(
@@ -331,7 +331,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:dynamodb:us-east-1:123456789012:table/ExampleTableWithStream/stream/2015-06-27T00:48:05.899"
@@ -342,7 +342,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::new();
@@ -354,7 +354,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -405,7 +405,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("dynamodb_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = DynamoDbRecord::new(payload).expect("Failed to deserialize DynamoDbRecord");
+        let event = DynamoDbRecord::new(&payload).expect("Failed to deserialize DynamoDbRecord");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
