@@ -21,6 +21,7 @@ mod harness;
 use harness::prelude::*;
 use libdd_trace_protobuf::pb;
 use prost::Message as _;
+use tokio::io::AsyncReadExt;
 
 const TRACES_PATH: &str = "/api/v0.2/traces";
 const LOGS_PATH: &str = "/api/v2/logs";
@@ -62,6 +63,71 @@ async fn end_invocation_and_wait(
         .await
         .unwrap();
     s.api.wait_for_next_calls(next_call, deadline).await
+}
+
+/// A peer that accepts the SnapStart credentials connection but never answers the TLS
+/// ClientHello must not hold the end-of-invocation flush past Lambda's deadline.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn stalled_aws_credentials_handshake_releases_next() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled credentials endpoint");
+    let credentials_url = format!("https://{}/", listener.local_addr().unwrap());
+    let (hello_tx, hello_rx) = tokio::sync::oneshot::channel();
+    let _server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept credentials call");
+        let mut hello = [0; 5];
+        socket
+            .read_exact(&mut hello)
+            .await
+            .expect("read ClientHello");
+        hello_tx.send(hello[0]).expect("record ClientHello");
+        std::future::pending::<()>().await;
+        drop(socket);
+    });
+
+    let mut bc = s
+        .bottlecap()
+        .secret_from(&credentials_url)
+        .env("DD_AWS_SECRETS_CONNECT_TIMEOUT", "2")
+        .spawn();
+    // The 2 s connect timeout leaves wide room for the flush and next poll, and the
+    // deadline fails well before a silent peer would close the connection on its own.
+    let deadline = s
+        .invoke("req-stalled-aws", secs(18), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-stalled-aws", true)
+        .await
+        .unwrap();
+    s.api
+        .send_telemetry(&[function_log("stalled AWS credentials")], STARTUP_BUDGET)
+        .await
+        .unwrap();
+    deliver_runtime_done(&s.api, "req-stalled-aws", true)
+        .await
+        .unwrap();
+
+    let record_type = tokio::time::timeout_at(deadline.into(), hello_rx)
+        .await
+        .expect("no credentials handshake before invocation deadline")
+        .expect("credentials listener closed without a handshake");
+    assert_eq!(
+        record_type, 22,
+        "credentials call did not send a TLS handshake"
+    );
+    assert!(
+        s.api.next_call_at(2).is_none(),
+        "the extension called /next while the credentials handshake was stalled"
+    );
+    assert!(
+        s.api.wait_for_next_calls(2, deadline).await,
+        "stalled AWS credentials held /next past the invocation deadline. {}",
+        bc.log_tail(40)
+    );
+    s.shutdown_cleanly(&mut bc).await;
 }
 
 /// T2 (no hang). A 503 storm must not hold the Invoke phase: retries are
