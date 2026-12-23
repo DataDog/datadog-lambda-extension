@@ -76,6 +76,16 @@ pub enum NextEventResponse {
     },
 }
 
+impl NextEventResponse {
+    /// The event's deadline in Unix epoch milliseconds. `None` when it is `0`,
+    /// which the extension uses for a SHUTDOWN it made up after an error.
+    #[must_use]
+    pub fn deadline_ms(&self) -> Option<u64> {
+        let (Self::Invoke { deadline_ms, .. } | Self::Shutdown { deadline_ms, .. }) = self;
+        Some(*deadline_ms).filter(|d| *d > 0)
+    }
+}
+
 /// Return the base URL for the Lambda Runtime API
 ///
 #[must_use]
