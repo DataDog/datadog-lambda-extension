@@ -7,6 +7,7 @@ use futures::future::join_all;
 use hyper::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use std::{io::Write, sync::Arc};
 use thiserror::Error as ThisError;
@@ -36,7 +37,9 @@ pub struct Flusher {
     endpoint: String,
     config: Arc<config::Config>,
     api_key_factory: Arc<ApiKeyFactory>,
-    headers: OnceCell<HeaderMap>,
+    // Shared with clones: `LogsFlusher::flush` clones each flusher.
+    headers: Arc<OnceCell<HeaderMap>>,
+    invalid_api_key_logged: Arc<AtomicBool>,
 }
 
 impl Flusher {
@@ -52,7 +55,8 @@ impl Flusher {
             endpoint,
             config,
             api_key_factory,
-            headers: OnceCell::new(),
+            headers: Arc::new(OnceCell::new()),
+            invalid_api_key_logged: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -70,7 +74,10 @@ impl Flusher {
                 .unwrap_or_default();
         };
         let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
-            error!("LOGS | Skipping flushing: The API key is not a valid header value");
+            // Log once: this runs per flush, and the log line comes back as a log.
+            if !self.invalid_api_key_logged.swap(true, Ordering::Relaxed) {
+                error!("LOGS | Skipping flushing: The API key is not a valid header value");
+            }
             return vec![];
         };
         api_key_header.set_sensitive(true);
@@ -239,13 +246,15 @@ impl LogsFlusher {
             config.logs_config_logs_dd_url.clone()
         };
 
-        // Create primary flusher
-        flushers.push(Flusher::new(
-            Arc::clone(&api_key_factory),
-            endpoint,
-            config.clone(),
-            client.clone(),
-        ));
+        // An empty URL means the site is invalid, which `get_config` logged already.
+        if !endpoint.is_empty() {
+            flushers.push(Flusher::new(
+                Arc::clone(&api_key_factory),
+                endpoint,
+                config.clone(),
+                client.clone(),
+            ));
+        }
 
         // Create flushers for additional endpoints
         for endpoint in &config.logs_config_additional_endpoints {
@@ -353,6 +362,23 @@ mod tests {
             .post(server.url("/api/v2/logs"))
             .timeout(timeout)
             .body("test")
+    }
+
+    #[tokio::test]
+    async fn flush_skips_invalid_api_key_and_logs_once() {
+        let flusher = Flusher::new(
+            Arc::new(ApiKeyFactory::new("api-key\r\n")),
+            "http://127.0.0.1:1".to_string(),
+            Arc::new(config::Config::default()),
+            reqwest::Client::new(),
+        );
+        // `LogsFlusher::flush` works on a clone, so the clone must share the state.
+        let failed = flusher
+            .clone()
+            .flush(Some(Arc::new(vec![Bytes::from_static(b"batch")])))
+            .await;
+        assert!(failed.is_empty());
+        assert!(flusher.invalid_api_key_logged.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

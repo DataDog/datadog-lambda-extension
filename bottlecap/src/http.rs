@@ -7,8 +7,7 @@ use axum::{
 use bytes::Bytes;
 use core::time::Duration;
 use datadog_fips::reqwest_adapter::{
-    CertificateDer, TlsOptions, create_reqwest_client_builder,
-    create_reqwest_client_builder_with_tls,
+    CertificateDer, TlsOptions, create_reqwest_client_builder_with_tls,
 };
 use std::sync::Arc;
 use std::{collections::HashMap, error::Error, fs::File, io::BufReader};
@@ -16,11 +15,8 @@ use tracing::{debug, error, warn};
 
 #[must_use]
 pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
-    build_client(config, true).unwrap_or_else(|e| {
-        error!(
-            "HTTP | Unable to build HTTP client: {e:?}, falling back to a default client without the configured proxy, TLS and timeout settings"
-        );
-        //TODO this fallback doesn't respect the flush timeout
+    build_client_or_fallback(config, true).unwrap_or_else(|e| {
+        error!("HTTP | Unable to build an HTTP client: {e}, using the defaults");
         reqwest::Client::new()
     })
 }
@@ -30,24 +26,26 @@ pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
 /// Returns `None` rather than fall back to a client that follows redirects.
 #[must_use]
 pub fn get_client_without_redirects(config: &Arc<config::Config>) -> Option<reqwest::Client> {
-    build_client(config, false)
-        .or_else(|e| {
-            error!(
-                "HTTP | Unable to build HTTP client without redirects: {e:?}, retrying without the configured proxy, TLS and timeout settings"
-            );
-            Ok::<_, Box<dyn Error>>(
-                create_reqwest_client_builder()?
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?,
-            )
-        })
-        .inspect_err(|e| error!("Unable to build an HTTP client without redirects: {e}"))
+    build_client_or_fallback(config, false)
+        .inspect_err(|e| error!("HTTP | Unable to build an HTTP client without redirects: {e}"))
         .ok()
+}
+
+/// A bad proxy falls back to a client without it, which keeps the timeouts.
+fn build_client_or_fallback(
+    config: &Arc<config::Config>,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, Box<dyn Error>> {
+    build_client(config, follow_redirects, true).or_else(|e| {
+        error!("HTTP | Unable to parse proxy configuration: {e}, no proxy will be used");
+        build_client(config, follow_redirects, false)
+    })
 }
 
 fn build_client(
     config: &Arc<config::Config>,
     follow_redirects: bool,
+    use_proxy: bool,
 ) -> Result<reqwest::Client, Box<dyn Error>> {
     // TLS settings go through the adapter: the FIPS build ignores reqwest's own TLS setters.
     let mut tls_options = TlsOptions::default();
@@ -116,7 +114,7 @@ fn build_client(
     }
 
     // This covers DD_PROXY_HTTPS and HTTPS_PROXY
-    if let Some(https_uri) = &config.proxy_https {
+    if let Some(https_uri) = config.proxy_https.as_ref().filter(|_| use_proxy) {
         let proxy = reqwest::Proxy::https(https_uri.clone())?;
         Ok(client.proxy(proxy).build()?)
     } else {
@@ -234,6 +232,35 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn bad_proxy_falls_back_to_client_with_timeout() {
+        // Accepts connections and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let cfg = Arc::new(config::Config {
+            proxy_https: Some("http://bad proxy".to_string()),
+            flush_timeout: 1,
+            ..config::Config::default()
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        for client in [
+            get_client(&cfg),
+            get_client_without_redirects(&cfg).expect("client"),
+        ] {
+            let result = tokio::time::timeout(Duration::from_secs(5), client.get(&url).send())
+                .await
+                .expect("the fallback client must keep the flush timeout");
+            assert!(result.expect_err("no response").is_timeout());
+        }
     }
 
     /// Verifies that the shared reqwest client does not pool idle connections:
