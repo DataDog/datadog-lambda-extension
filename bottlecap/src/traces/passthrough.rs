@@ -20,6 +20,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error};
 
 use crate::config::Config;
+use crate::traces::trace_agent::RouterExtension;
 
 /// Feature flag configuration (rules) used by the tracers' flag providers.
 pub const FLAG_CONFIG_PATH: &str = "/api/v2/feature-flagging/config/rules-based/server";
@@ -76,6 +77,16 @@ impl Passthrough {
         Router::new()
             .route(FLAG_CONFIG_PATH, get(flag_config))
             .with_state(self)
+    }
+}
+
+impl RouterExtension for Passthrough {
+    fn extend(&self, router: Router) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(router.merge(self.clone().router()))
+    }
+
+    fn endpoints(&self) -> &'static [&'static str] {
+        &[FLAG_CONFIG_PATH]
     }
 }
 
