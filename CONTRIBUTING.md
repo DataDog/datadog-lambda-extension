@@ -31,7 +31,7 @@ git push --force-with-lease
 
 ## Run the checks
 
-The Rust code is in `bottlecap/`. Before you push, run these commands from that directory. CI runs the same checks:
+The Rust code is in `bottlecap/`. Before you push, run these commands from that directory. CI runs these checks and some others:
 
 ```sh
 cargo fmt --all -- --check
