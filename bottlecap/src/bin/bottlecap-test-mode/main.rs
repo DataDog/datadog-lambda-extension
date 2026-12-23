@@ -167,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         metrics_flushers,
         metrics_aggregator_handle,
         None,
+        pipeline.ingest_barrier,
     ));
 
     let ingest_barrier = trace_agent.ingest_barrier();
