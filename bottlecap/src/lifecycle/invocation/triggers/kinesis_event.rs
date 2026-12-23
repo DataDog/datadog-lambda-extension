@@ -44,10 +44,10 @@ pub struct KinesisEntity {
 }
 
 impl Trigger for KinesisRecord {
-    fn new(payload: Value) -> Option<Self> {
+    fn new(payload: &Value) -> Option<Self> {
         let records = payload.get("Records").and_then(Value::as_array);
         match records {
-            Some(records) => match serde_json::from_value::<KinesisRecord>(records[0].clone()) {
+            Some(records) => match KinesisRecord::deserialize(&records[0]) {
                 Ok(event) => Some(event),
                 Err(e) => {
                     debug!("Failed to deserialize Kinesis Record: {e}");
@@ -187,7 +187,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = KinesisRecord::new(payload).expect("Failed to deserialize into Record");
+        let result = KinesisRecord::new(&payload).expect("Failed to deserialize into Record");
 
         let expected = KinesisRecord {
             event_id:
@@ -226,7 +226,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize S3Record");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize S3Record");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -261,7 +261,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize KinesisRecord");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize KinesisRecord");
         let tags = event.get_tags();
 
         let expected = HashMap::from([(
@@ -276,7 +276,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize KinesisRecord");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize KinesisRecord");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:kinesis:sa-east-1:425362996713:stream/kinesisStream".to_string()
@@ -287,7 +287,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize KinesisRecord");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize KinesisRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -309,7 +309,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize KinesisRecord");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize KinesisRecord");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -357,7 +357,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("kinesis_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = KinesisRecord::new(payload).expect("Failed to deserialize KinesisRecord");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize KinesisRecord");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
@@ -408,7 +408,7 @@ mod tests {
         let json = read_json_file("kinesis_event.json");
         let payload: Value = serde_json::from_str(&json).expect("Failed to deserialize into Value");
 
-        let event = KinesisRecord::new(payload.clone()).expect("Failed to deserialize");
+        let event = KinesisRecord::new(&payload).expect("Failed to deserialize");
         let checkpoints = event.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 1);

@@ -71,10 +71,10 @@ pub struct Attributes {
 }
 
 impl Trigger for SqsRecord {
-    fn new(payload: Value) -> Option<Self> {
+    fn new(payload: &Value) -> Option<Self> {
         let records = payload.get("Records").and_then(Value::as_array);
         match records {
-            Some(records) => match serde_json::from_value::<SqsRecord>(records[0].clone()) {
+            Some(records) => match SqsRecord::deserialize(&records[0]) {
                 Ok(event) => Some(event),
                 Err(e) => {
                     debug!("Failed to deserialize SQS Record: {e}");
@@ -339,7 +339,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = SqsRecord::new(payload).expect("Failed to deserialize into Record");
+        let result = SqsRecord::new(&payload).expect("Failed to deserialize into Record");
 
         let message_attributes = HashMap::<String, MessageAttribute>::from([
             ("_datadog".to_string(), MessageAttribute {
@@ -391,7 +391,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -423,7 +423,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let tags = event.get_tags();
 
         let expected = HashMap::from([
@@ -447,7 +447,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:sqs:us-east-1:123456789012:MyQueue"
@@ -475,7 +475,7 @@ mod tests {
 
         payload["Records"] = Value::from(vec![first, second]);
 
-        let trigger = SqsRecord::new(payload.clone()).expect("Failed to deserialize SqsRecord");
+        let trigger = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let checkpoints = trigger.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 2, "expected one checkpoint per record");
@@ -521,7 +521,7 @@ mod tests {
         second["body"] = Value::from("world!"); // 6 bytes
         payload["Records"] = Value::from(vec![first, second]);
 
-        let trigger = SqsRecord::new(payload.clone()).expect("Failed to deserialize SqsRecord");
+        let trigger = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let checkpoints = trigger.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 2);
@@ -541,7 +541,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -563,7 +563,7 @@ mod tests {
     fn test_get_carrier_binary() {
         let json = read_json_file("sqs_event_binary.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -585,7 +585,7 @@ mod tests {
     fn test_get_carrier_binary_custom_label() {
         let json = read_json_file("sqs_event_binary_custom_label.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -607,7 +607,7 @@ mod tests {
     fn test_get_carrier_from_sns() {
         let json = read_json_file("sns_sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -629,7 +629,7 @@ mod tests {
     fn test_get_carrier_from_sns_binary() {
         let json = read_json_file("sns_sqs_binary_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -666,7 +666,7 @@ mod tests {
         // body is the raw published message (no SNS envelope).
         let json = read_json_file("sqs_binary_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         assert_eq!(
@@ -688,7 +688,7 @@ mod tests {
     fn test_get_carrier_from_eventbridge() {
         let json = read_json_file("eventbridge_sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize EventBridgeEvent");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize EventBridgeEvent");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -716,7 +716,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -764,7 +764,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("sqs_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize SqsRecord");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
@@ -812,7 +812,7 @@ mod tests {
     fn extract_java_sqs_header_context() {
         let json = read_json_file("eventbridge_sqs_java_header_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = SqsRecord::new(payload).expect("Failed to deserialize EventBridgeEvent");
+        let event = SqsRecord::new(&payload).expect("Failed to deserialize EventBridgeEvent");
 
         assert_eq!(
             extract_trace_context_from_aws_trace_header(Some(

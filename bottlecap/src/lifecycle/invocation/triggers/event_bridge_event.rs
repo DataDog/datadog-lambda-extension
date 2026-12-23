@@ -32,8 +32,8 @@ pub struct EventBridgeEvent {
 }
 
 impl Trigger for EventBridgeEvent {
-    fn new(payload: Value) -> Option<Self> {
-        match serde_json::from_value(payload) {
+    fn new(payload: &Value) -> Option<Self> {
+        match Self::deserialize(payload) {
             Ok(event) => Some(event),
             Err(e) => {
                 debug!("Failed to deserialize EventBridge Event: {}", e);
@@ -178,7 +178,7 @@ mod tests {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let result =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize into EventBridgeEvent");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize into EventBridgeEvent");
 
         let expected = EventBridgeEvent {
             id: "bd3c8258-8d30-007c-2562-64715b2d0ea8".to_string(),
@@ -228,7 +228,7 @@ mod tests {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize into EventBridgeEvent");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize into EventBridgeEvent");
 
         let mut span = Span::default();
         let service_mapping = HashMap::new();
@@ -244,7 +244,7 @@ mod tests {
         let json = read_json_file("eventbridge_no_resource_name_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize into EventBridgeEvent");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize into EventBridgeEvent");
 
         let mut span = Span::default();
         let service_mapping = HashMap::new();
@@ -258,7 +258,7 @@ mod tests {
         let json = read_json_file("eventbridge_no_timestamp_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize into EventBridgeEvent");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize into EventBridgeEvent");
 
         let mut span = Span::default();
         let service_mapping = HashMap::new();
@@ -273,7 +273,8 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = EventBridgeEvent::new(payload).expect("Failed to deserialize EventBridgeEvent");
+        let event =
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize EventBridgeEvent");
         assert_eq!(event.get_arn("us-east-1"), "my.event");
     }
 
@@ -299,7 +300,7 @@ mod tests {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize EventBridge Event");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize EventBridge Event");
         assert_eq!(
             event.get_dsm_edge_tags(),
             Some(vec![
@@ -351,7 +352,7 @@ mod tests {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            EventBridgeEvent::new(payload).expect("Failed to deserialize EventBridge Event");
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize EventBridge Event");
         let carrier = event.get_carrier();
 
         let expected = HashMap::from([
@@ -379,7 +380,8 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = EventBridgeEvent::new(payload).expect("Failed to deserialize EventBridgeEvent");
+        let event =
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize EventBridgeEvent");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -432,7 +434,8 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("eventbridge_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = EventBridgeEvent::new(payload).expect("Failed to deserialize EventBridgeEvent");
+        let event =
+            EventBridgeEvent::new(&payload).expect("Failed to deserialize EventBridgeEvent");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([

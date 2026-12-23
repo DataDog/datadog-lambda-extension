@@ -62,8 +62,8 @@ pub struct RequestContextHTTP {
 }
 
 impl Trigger for APIGatewayHttpEvent {
-    fn new(payload: Value) -> Option<Self> {
-        serde_json::from_value(payload).ok()?
+    fn new(payload: &Value) -> Option<Self> {
+        Self::deserialize(payload).ok()
     }
 
     fn is_match(payload: &Value) -> bool {
@@ -243,7 +243,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = APIGatewayHttpEvent::new(payload)
+        let result = APIGatewayHttpEvent::new(&payload)
             .expect("Failed to deserialize into APIGatewayHttpEvent");
 
         let expected = APIGatewayHttpEvent {
@@ -313,7 +313,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -347,7 +347,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         let tags = event.get_tags();
         let expected = HashMap::from([
             (
@@ -376,7 +376,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event_parameterized.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -409,7 +409,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event_parameterized.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         let tags = event.get_tags();
 
         let expected = HashMap::from([
@@ -434,7 +434,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         assert_eq!(
             event.get_arn("sa-east-1"),
             "arn:aws:apigateway:sa-east-1::/restapis/x02yirxc7a/stages/$default"
@@ -446,7 +446,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
         assert_eq!(
             event.get_dd_resource_key("sa-east-1"),
             Some("arn:aws:apigateway:sa-east-1::/apis/x02yirxc7a".to_string())
@@ -458,7 +458,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -512,7 +512,7 @@ mod tests {
         let json = read_json_file("api_gateway_http_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            APIGatewayHttpEvent::new(payload).expect("Failed to deserialize APIGatewayHttpEvent");
+            APIGatewayHttpEvent::new(&payload).expect("Failed to deserialize APIGatewayHttpEvent");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
