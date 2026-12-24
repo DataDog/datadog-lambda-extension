@@ -58,7 +58,6 @@ In another shell, start at the same checkout's repository root:
 ```bash
 cd bottlecap
 DD_APM_DD_URL=http://127.0.0.1:8127 \
-DD_LAMBDA_EXTENSION_COMPUTE_STATS=true \
 DD_SERVICE=mock-intake-smoke DD_ENV=local DD_VERSION=smoke \
 ./target/debug/bottlecap-test-mode
 ```

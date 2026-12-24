@@ -185,7 +185,7 @@ impl Default for LambdaConfig {
             lambda_proc_enhanced_metrics: true,
             capture_lambda_payload: false,
             capture_lambda_payload_max_depth: 10,
-            lambda_extension_compute_stats: false,
+            lambda_extension_compute_stats: true,
             serverless_error_sampler_enabled: None,
             apm_error_tps: None,
             span_dedup_timeout: None,
@@ -285,8 +285,9 @@ pub struct LambdaConfigSource {
     pub capture_lambda_payload: Option<bool>,
     #[serde(deserialize_with = "deser_opt_lossless")]
     pub capture_lambda_payload_max_depth: Option<u32>,
-    /// `DD_LAMBDA_EXTENSION_COMPUTE_STATS` — when true, the extension computes
-    /// APM trace stats locally instead of letting the backend do it.
+    /// `DD_LAMBDA_EXTENSION_COMPUTE_STATS`: when true (default), the extension computes
+    /// APM trace stats unless the tracer reports client-computed stats; when false, the
+    /// backend computes them.
     #[serde(deserialize_with = "deser_opt_bool")]
     pub lambda_extension_compute_stats: Option<bool>,
 
@@ -796,18 +797,24 @@ mod lambda_config_tests {
     }
 
     #[test]
-    fn lambda_extension_compute_stats_from_env() {
-        let config = load(|jail| {
-            jail.set_env("DD_LAMBDA_EXTENSION_COMPUTE_STATS", "true");
+    fn lambda_extension_compute_stats_disabled_from_env_and_yaml() {
+        let env = load(|jail| {
+            jail.set_env("DD_LAMBDA_EXTENSION_COMPUTE_STATS", "false");
             Ok(())
         });
-        assert!(config.ext.lambda_extension_compute_stats);
+        assert!(!env.ext.lambda_extension_compute_stats);
+
+        let yaml = load(|jail| {
+            jail.create_file("datadog.yaml", "lambda_extension_compute_stats: false\n")?;
+            Ok(())
+        });
+        assert!(!yaml.ext.lambda_extension_compute_stats);
     }
 
     #[test]
-    fn lambda_extension_compute_stats_defaults_false() {
+    fn lambda_extension_compute_stats_defaults_true() {
         let config = load(|_| Ok(()));
-        assert!(!config.ext.lambda_extension_compute_stats);
+        assert!(config.ext.lambda_extension_compute_stats);
     }
 
     #[test]

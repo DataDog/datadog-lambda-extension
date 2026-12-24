@@ -992,15 +992,9 @@ mod tests {
         let start = get_current_timestamp_nanos();
 
         let tags_provider = create_tags_provider(create_test_config());
-        let mut span = create_test_span(11, 222, 333, start, true, tags_provider);
+        let span = create_test_span(11, 222, 333, start, true, tags_provider);
 
         let traces: Vec<Vec<pb::Span>> = vec![vec![span.clone()]];
-
-        // The trace processor stamps `_dd.compute_stats="1"` on each span's meta when neither
-        // the extension nor the tracer computes stats (default test config: both false).
-        // Mirror that on the expected span (input `traces` was already cloned above).
-        span.meta
-            .insert(COMPUTE_STATS_KEY.to_string(), "1".to_string());
 
         let header_tags = tracer_header_tags::TracerHeaderTags {
             lang: "nodejs",
@@ -2468,9 +2462,9 @@ mod tests {
 
     /// `process_traces` enriches every span (adding the tags-provider map), so the
     /// payload it sends is larger than the raw msgpack the tracer posted. `body_size`
-    /// must reflect that enriched, protobuf-encoded size — not the smaller ingress
-    /// size — otherwise the aggregator/coalesce caps undercount and oversized payloads
-    /// reach the backend and get a 413. This is the default config (no local stats).
+    /// must reflect that enriched, protobuf-encoded size (not the smaller ingress
+    /// size), otherwise the aggregator/coalesce caps undercount and oversized payloads
+    /// reach the backend and get a 413. Uses the default config.
     #[test]
     fn test_process_traces_body_size_reflects_enriched_payload() {
         let config = Arc::new(Config {
