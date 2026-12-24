@@ -77,7 +77,7 @@ use bottlecap::{
     startup::build_trace_agent,
     tags::{lambda::tags::FUNCTION_ARN_KEY, provider::Provider as TagProvider},
     traces::{
-        intake_base_url, proxy_aggregator,
+        proxy_aggregator,
         trace_agent::{IngestBarrier, RouterExtension, TRACE_AGENT_PORT},
     },
 };
@@ -138,7 +138,6 @@ async fn main() -> anyhow::Result<()> {
         None,
         &shared_client,
         Arc::clone(&proxy_aggregator),
-        Some(stats_url_from_trace_intake(&config.apm_dd_url)),
     );
     let shutdown_token = pipeline.shutdown_token;
 
@@ -378,18 +377,6 @@ fn receiver_port(value: Option<&str>) -> anyhow::Result<u16> {
         .ok_or_else(|| {
             anyhow::anyhow!("{ENV_RECEIVER_PORT} must be a port in 1-65535, got {value:?}")
         })
-}
-
-/// Point stats at the same host as traces.
-///
-/// `DD_APM_DD_URL` only moves the trace intake; stats would otherwise be
-/// derived from `DD_SITE` and leave the harness's fake-intake, so the
-/// binary's `/v0.6/stats` path could not be exercised locally. `apm_dd_url`
-/// is already a fully-resolved trace endpoint, so strip the trace route
-/// before appending the stats one. With `DD_APM_DD_URL` unset this
-/// reproduces the site-derived default.
-fn stats_url_from_trace_intake(apm_dd_url: &str) -> String {
-    libdd_trace_utils::config_utils::trace_stats_url_prefixed(intake_base_url(apm_dd_url))
 }
 
 /// The work `POST /flush` performs, returning `true` when payloads were lost.
@@ -667,23 +654,6 @@ mod tests {
         }))
         .await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-    }
-
-    #[test]
-    fn stats_url_follows_the_overridden_trace_intake() {
-        assert_eq!(
-            stats_url_from_trace_intake("http://127.0.0.1:8080/api/v0.2/traces"),
-            "http://127.0.0.1:8080/api/v0.2/stats"
-        );
-    }
-
-    #[test]
-    fn stats_url_matches_the_site_default_when_not_overridden() {
-        let site = "datadoghq.com";
-        assert_eq!(
-            stats_url_from_trace_intake(&libdd_trace_utils::config_utils::trace_intake_url(site)),
-            libdd_trace_utils::config_utils::trace_stats_url(site)
-        );
     }
 
     #[test]
