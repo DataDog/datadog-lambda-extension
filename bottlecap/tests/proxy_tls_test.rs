@@ -10,10 +10,10 @@
 )]
 
 //! With `DD_PROXY_HTTPS` set to a CONNECT proxy and `DD_TLS_CERT_FILE` holding the CA
-//! that signed the intake's certificate, a trace and metrics reach the intake through the
+//! that signed the intake's certificate, a trace, stats, and metrics reach the intake through the
 //! tunnel. The handshake inside the tunnel must trust that CA, as a TLS-intercepting proxy
-//! requires. Traces use the trace agent's client and metrics the shared reqwest client, so
-//! both TLS paths are covered. With `DD_SKIP_SSL_VALIDATION`, metrics reach an intake whose
+//! requires. Traces and stats use the trace agent's client and metrics the shared reqwest client,
+//! so both TLS paths are covered. With `DD_SKIP_SSL_VALIDATION`, metrics reach an intake whose
 //! certificate no trusted root signed. CI also runs these tests with the `fips` feature.
 
 mod fixtures;
@@ -30,6 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 const TRACES_PATH: &str = "/api/v0.2/traces";
 const SKETCHES_PATH: &str = "/api/beta/sketches";
+const STATS_PATH: &str = "/api/v0.2/stats";
 
 // Test PKI shared with `src/http.rs`: a private CA that is in no public root store, and a
 // `localhost` leaf it signed. See the comment on these constants there to regenerate.
@@ -404,5 +405,94 @@ async fn metrics_reach_untrusted_intake_with_skip_ssl_validation() {
         released,
         "/next was not called by the invoke deadline. {}",
         bc.log_tail(40)
+    );
+}
+
+/// Trace stats reach a private-CA HTTPS intake through `DD_PROXY_HTTPS` when
+/// `DD_TLS_CERT_FILE` names that CA, using origin-form inside the CONNECT tunnel.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn stats_reach_private_ca_intake_through_connect_proxy() {
+    install_crypto_provider();
+    let s = Scenario::start(FaultMode::Ok).await;
+    let (front, request_lines) = tls_front(s.intake.addr).await;
+    let proxy = connect_proxy(front).await;
+    let cert_dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = cert_dir.path().join("ca.pem");
+    std::fs::write(&ca_path, CA_PEM).expect("write CA");
+
+    let mut bc = s
+        .bottlecap()
+        .env("DD_APM_DD_URL", &format!("https://localhost:{front}"))
+        .env(
+            "DD_PROXY_HTTPS",
+            &format!("http://127.0.0.1:{}", proxy.port),
+        )
+        .env("DD_TLS_CERT_FILE", ca_path.to_str().expect("utf8 path"))
+        .env("DD_LAMBDA_EXTENSION_COMPUTE_STATS", "true")
+        .spawn();
+    let deadline = s
+        .invoke("req-1", secs(10), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+
+    // Load-bearing for `tls_front`, which records only the first request line per TLS
+    // connection: priority 0 with cold_start = false keeps TraceFlusher from opening a
+    // keep-alive connection on trace_http_client before POST /api/v0.2/stats.
+    let mut traces = fixtures::traces::make_traces_at(fixtures::traces::now_ns(), 1, 1, false);
+    traces[0][0]
+        .metrics
+        .insert("_sampling_priority_v1".to_string(), 0.0);
+    let status = post_trace(fixtures::traces::v04_msgpack(&traces), STARTUP_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "trace agent must accept the trace");
+
+    deliver_start(&s.api, "req-1", false).await.unwrap();
+    deliver_runtime_done(&s.api, "req-1", true).await.unwrap();
+    let released = s.api.wait_for_next_calls(2, deadline).await;
+
+    // End-of-invocation flush holds back the active 10-second concentrator
+    // bucket; SHUTDOWN calls flush_blocking_final(force_flush = true).
+    s.shutdown_cleanly(&mut bc).await;
+
+    let targets = proxy.targets.lock().unwrap().clone();
+    let request_lines = request_lines.lock().unwrap().clone();
+
+    assert!(
+        released,
+        "/next was not called by the invoke deadline. {}",
+        bc.log_tail(40)
+    );
+    assert!(
+        s.intake.requests_to(STATS_PATH).iter().any(|r| {
+            r.method == "POST"
+                && r.path == STATS_PATH
+                && r.status == 202
+                && r.api_key() == Some(TEST_API_KEY)
+                && !r.body.is_empty()
+        }),
+        "trace stats did not reach the private-CA intake through the proxy. CONNECTs: {targets:?}\nIntake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
+    );
+    let stats_lines: Vec<&String> = request_lines
+        .iter()
+        .filter(|l| l.contains(STATS_PATH))
+        .collect();
+    assert!(
+        !stats_lines.is_empty(),
+        "no stats request line was seen inside the tunnel. Lines: {request_lines:?}"
+    );
+    for line in &stats_lines {
+        assert_eq!(
+            line.as_str(),
+            format!("POST {STATS_PATH} HTTP/1.1"),
+            "stats request inside the CONNECT tunnel must use origin-form, not absolute-form"
+        );
+    }
+    assert!(
+        targets.contains(&format!("localhost:{front}")),
+        "stats did not go through the proxy. CONNECTs: {targets:?}"
     );
 }

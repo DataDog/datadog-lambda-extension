@@ -25,6 +25,7 @@ use tokio::io::AsyncReadExt;
 
 const TRACES_PATH: &str = "/api/v0.2/traces";
 const LOGS_PATH: &str = "/api/v2/logs";
+const STATS_PATH: &str = "/api/v0.2/stats";
 
 /// The root span with `trace_id` from an accepted trace request.
 fn decoded_root_span(request: &IntakeRequest, trace_id: u64) -> pb::Span {
@@ -375,5 +376,47 @@ async fn backend_owned_stats_rescues_errored_sampled_out_trace() {
         Some(0.0),
         "the rescue must not change the sampling priority. Intake:\n{}",
         s.intake.summary()
+    );
+}
+
+/// Trace stats follow `DD_APM_DD_URL`, not `DD_SITE`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn trace_stats_follow_apm_dd_url_override() {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s
+        .bottlecap()
+        .env("DD_LAMBDA_EXTENSION_COMPUTE_STATS", "true")
+        .spawn();
+    let deadline = s
+        .invoke("req-1", secs(10), 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+
+    let traces = fixtures::traces::make_traces_at(fixtures::traces::now_ns(), 1, 1, false);
+    let status = post_trace(fixtures::traces::v04_msgpack(&traces), STARTUP_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "trace agent must accept the trace");
+
+    let released = end_invocation_and_wait(&s, "req-1", true, 2, deadline).await;
+    assert!(released, "/next was not called. {}", bc.log_tail(40));
+
+    // End-of-invocation flush holds back the active 10-second concentrator
+    // bucket; SHUTDOWN calls flush_blocking_final(force_flush = true).
+    s.shutdown_cleanly(&mut bc).await;
+
+    let stats_requests = s.intake.requests_to(STATS_PATH);
+    assert!(
+        stats_requests.iter().any(|r| {
+            r.method == "POST"
+                && r.path == STATS_PATH
+                && r.status == 202
+                && r.api_key() == Some(TEST_API_KEY)
+                && !r.body.is_empty()
+        }),
+        "trace stats did not reach the DD_APM_DD_URL intake. Intake:\n{}\n{}",
+        s.intake.summary(),
+        bc.log_tail(40)
     );
 }

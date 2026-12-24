@@ -527,5 +527,5 @@ impl SynBlackhole {
 }
 
 /// A `host:port` nothing listens on. Connects fail at once with ECONNREFUSED,
-/// which keeps trace stats (they follow `DD_SITE`) off the network.
+/// which keeps remaining `DD_SITE`-derived HTTPS endpoints off the network.
 pub const CLOSED_PORT_URL: &str = "http://127.0.0.1:1";

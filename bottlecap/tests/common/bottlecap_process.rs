@@ -66,8 +66,9 @@ impl<'api> BottlecapBuilder<'api> {
         set(&mut env, "DD_SERVERLESS_FLUSH_STRATEGY", "end");
         // The fakes speak HTTP/1.1; the default client uses h2 prior knowledge.
         set(&mut env, "DD_HTTP_PROTOCOL", "http1");
-        // Trace stats follow DD_SITE over https. Route https through a closed
-        // port so they fail at once instead of reaching the network; the http
+        // Remaining DD_SITE-derived HTTPS endpoints (proxy routes, passthrough,
+        // delegated auth, OTLP fallback) are routed through a closed port so
+        // they fail at once instead of reaching the network; the http://
         // intake URLs bypass an https-only proxy.
         set(&mut env, "DD_PROXY_HTTPS", CLOSED_PORT_URL);
         let mut builder = Self {

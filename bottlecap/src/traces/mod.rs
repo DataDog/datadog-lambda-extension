@@ -52,6 +52,15 @@ pub fn intake_base_url(apm_dd_url: &str) -> &str {
         .trim_end_matches(TRACE_INTAKE_ROUTE)
 }
 
+/// Derives the trace stats intake URL from a resolved `apm_dd_url`.
+///
+/// Strips `TRACE_INTAKE_ROUTE` before appending the stats route. Reproduces
+/// the `DD_SITE` default when `DD_APM_DD_URL` is unset.
+#[must_use]
+pub fn stats_url_from_trace_intake(apm_dd_url: &str) -> String {
+    libdd_trace_utils::config_utils::trace_stats_url_prefixed(intake_base_url(apm_dd_url))
+}
+
 // Name of the placeholder invocation span set by Java and Go tracers
 pub(crate) const INVOCATION_SPAN_RESOURCE: &str = "dd-tracer-serverless-span";
 
@@ -65,7 +74,7 @@ const DD_ADDITIONAL_TAGS_HEADER: &str = "X-Datadog-Additional-Tags";
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::intake_base_url;
+    use super::{intake_base_url, stats_url_from_trace_intake};
 
     #[test]
     fn intake_base_url_strips_trace_route_and_trailing_slashes() {
@@ -91,6 +100,27 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(intake_base_url(input), expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn stats_url_follows_the_overridden_trace_intake() {
+        assert_eq!(
+            stats_url_from_trace_intake("http://127.0.0.1:8080/api/v0.2/traces"),
+            "http://127.0.0.1:8080/api/v0.2/stats"
+        );
+    }
+
+    #[test]
+    fn stats_url_matches_the_site_default_when_not_overridden() {
+        for site in ["datadoghq.com", "ddog-gov.com"] {
+            assert_eq!(
+                stats_url_from_trace_intake(&libdd_trace_utils::config_utils::trace_intake_url(
+                    site
+                )),
+                libdd_trace_utils::config_utils::trace_stats_url(site),
+                "site: {site}"
+            );
         }
     }
 }
