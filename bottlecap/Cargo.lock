@@ -2471,6 +2471,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libddwaf-src"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6167a636263578d16f5c2b7b8b6f78eee6c5fe45151d678fb29e0e192abfb28"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
 name = "libddwaf-sys"
 version = "2.1.0"
 source = "git+https://github.com/DataDog/libddwaf-rust?rev=bbada5255bf8e9105c06b03ce6d5d63a7c337e2a#bbada5255bf8e9105c06b03ce6d5d63a7c337e2a"
@@ -2478,10 +2487,15 @@ dependencies = [
  "bindgen 0.72.1",
  "flate2",
  "hyper-rustls",
+ "lazy_static",
  "libc",
+ "libddwaf-src",
+ "libloading",
  "reqwest",
  "rustls",
  "tar",
+ "tempfile",
+ "tracing",
  "yoke-derive",
  "zstd",
 ]
