@@ -56,8 +56,8 @@ pub struct Identity {
 }
 
 impl Trigger for APIGatewayWebSocketEvent {
-    fn new(payload: Value) -> Option<Self> {
-        match serde_json::from_value(payload) {
+    fn new(payload: &Value) -> Option<Self> {
+        match Self::deserialize(payload) {
             Ok(event) => Some(event),
             Err(e) => {
                 debug!("Failed to deserialize APIGatewayWebSocketEvent: {}", e);
@@ -199,7 +199,7 @@ mod tests {
     fn test_new_connect_event() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = APIGatewayWebSocketEvent::new(payload)
+        let result = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize into APIGatewayWebSocketEvent");
 
         let expected = APIGatewayWebSocketEvent {
@@ -236,7 +236,7 @@ mod tests {
     fn test_new_message_event() {
         let json = read_json_file("api_gateway_websocket_message_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = APIGatewayWebSocketEvent::new(payload)
+        let result = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize into APIGatewayWebSocketEvent");
 
         let expected = APIGatewayWebSocketEvent {
@@ -273,7 +273,7 @@ mod tests {
     fn test_new_disconnect_event() {
         let json = read_json_file("api_gateway_websocket_disconnect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = APIGatewayWebSocketEvent::new(payload)
+        let result = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize into APIGatewayWebSocketEvent");
 
         let expected = APIGatewayWebSocketEvent {
@@ -328,7 +328,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = APIGatewayWebSocketEvent::new(payload)
+        let event = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize APIGatewayWebSocketEvent");
 
         let mut span = Span::default();
@@ -365,7 +365,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = APIGatewayWebSocketEvent::new(payload)
+        let event = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize APIGatewayWebSocketEvent");
 
         let tags = event.get_tags();
@@ -388,7 +388,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = APIGatewayWebSocketEvent::new(payload)
+        let event = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize APIGatewayWebSocketEvent");
 
         assert_eq!(
@@ -401,7 +401,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = APIGatewayWebSocketEvent::new(payload)
+        let event = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize APIGatewayWebSocketEvent");
 
         // Test 1: Specific mapping takes priority
@@ -456,7 +456,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("api_gateway_websocket_connect_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = APIGatewayWebSocketEvent::new(payload)
+        let event = APIGatewayWebSocketEvent::new(&payload)
             .expect("Failed to deserialize APIGatewayWebSocketEvent");
 
         // Test 1: With specific mapping - still respects mapping

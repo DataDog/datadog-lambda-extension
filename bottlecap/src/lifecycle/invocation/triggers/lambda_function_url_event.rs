@@ -47,11 +47,11 @@ pub struct Http {
 }
 
 impl Trigger for LambdaFunctionUrlEvent {
-    fn new(payload: serde_json::Value) -> Option<Self>
+    fn new(payload: &Value) -> Option<Self>
     where
         Self: Sized,
     {
-        serde_json::from_value(payload).ok()?
+        Self::deserialize(payload).ok()
     }
 
     fn is_match(payload: &serde_json::Value) -> bool
@@ -202,7 +202,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = LambdaFunctionUrlEvent::new(payload)
+        let result = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize into LambdaFunctionUrlEvent");
 
         let expected = LambdaFunctionUrlEvent {
@@ -281,7 +281,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
@@ -312,7 +312,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
         let tags = event.get_tags();
         let expected = HashMap::from([
@@ -332,7 +332,7 @@ mod tests {
         unsafe { env::set_var("AWS_LAMBDA_FUNCTION_NAME", "mock-lambda") };
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
         assert_eq!(
             event.get_arn("sa-east-1"),
@@ -346,7 +346,7 @@ mod tests {
     fn test_get_arn_non_default_partitions() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
 
         // This test only exercises the partition portion of the ARN, so derive the
@@ -371,7 +371,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
 
         // Test 1: Specific mapping takes priority
@@ -420,7 +420,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("lambda_function_url_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = LambdaFunctionUrlEvent::new(payload)
+        let event = LambdaFunctionUrlEvent::new(&payload)
             .expect("Failed to deserialize LambdaFunctionUrlEvent");
 
         // Test 1: With specific mapping - still respects mapping

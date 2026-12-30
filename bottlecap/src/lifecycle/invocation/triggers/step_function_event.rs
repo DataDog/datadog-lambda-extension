@@ -60,21 +60,21 @@ pub struct StateMachine {
 }
 
 impl Trigger for StepFunctionEvent {
-    fn new(payload: serde_json::Value) -> Option<Self>
+    fn new(payload: &serde_json::Value) -> Option<Self>
     where
         Self: Sized,
     {
         let p = payload
             .get(DATADOG_LEGACY_LAMBDA_PAYLOAD)
-            .unwrap_or(&payload)
+            .unwrap_or(payload)
             .get(DATADOG_CARRIER_KEY)
             .unwrap_or(
                 payload
                     .get(DATADOG_LEGACY_LAMBDA_PAYLOAD)
-                    .unwrap_or(&payload),
+                    .unwrap_or(payload),
             );
 
-        match serde_json::from_value::<StepFunctionEvent>(p.clone()) {
+        match StepFunctionEvent::deserialize(p) {
             Ok(event) => Some(event),
             Err(e) => {
                 tracing::debug!("Failed to deserialize Step Function Event: {e}");
@@ -290,7 +290,8 @@ mod tests {
         for file in test_files {
             let json = read_json_file(file);
             let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-            let result = StepFunctionEvent::new(payload).expect("Failed to deserialize into Event");
+            let result =
+                StepFunctionEvent::new(&payload).expect("Failed to deserialize into Event");
 
             assert_eq!(result, expected);
         }
@@ -320,7 +321,7 @@ mod tests {
                 payload
                     .pointer_mut(context_path)
                     .expect("Step Functions context")["State"]["RetryCount"] = retry_count.into();
-                let expected = StepFunctionEvent::new(payload.clone())
+                let expected = StepFunctionEvent::new(&payload)
                     .expect("Failed to deserialize event with RedriveCount")
                     .get_span_context();
 
@@ -360,7 +361,7 @@ mod tests {
             payload["Execution"]["RedriveCount"] = 1.into();
             payload["State"]["RetryCount"] = retry_count.into();
             let event =
-                StepFunctionEvent::new(payload).expect("Failed to deserialize redriven event");
+                StepFunctionEvent::new(&payload).expect("Failed to deserialize redriven event");
 
             assert_eq!(event.execution.redrive_count, 1);
             assert_eq!(event.get_span_context().trace_id, 5_744_042_798_732_701_615);
@@ -401,7 +402,8 @@ mod tests {
         for file in test_files {
             let json = read_json_file(file);
             let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-            let result = StepFunctionEvent::new(payload).expect("Failed to deserialize into Event");
+            let result =
+                StepFunctionEvent::new(&payload).expect("Failed to deserialize into Event");
 
             assert_eq!(result, expected);
         }
@@ -438,7 +440,8 @@ mod tests {
         for file in test_files {
             let json = read_json_file(file);
             let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-            let result = StepFunctionEvent::new(payload).expect("Failed to deserialize into Event");
+            let result =
+                StepFunctionEvent::new(&payload).expect("Failed to deserialize into Event");
 
             assert_eq!(result, expected);
         }
@@ -490,7 +493,7 @@ mod tests {
             let payload = serde_json::from_str(&json)
                 .unwrap_or_else(|_| panic!("Failed to deserialize into Value from {file}"));
 
-            let event = StepFunctionEvent::new(payload)
+            let event = StepFunctionEvent::new(&payload)
                 .unwrap_or_else(|| panic!("Failed to deserialize StepFunctionEvent from {file}"));
 
             let tags = event.get_tags();
@@ -509,7 +512,7 @@ mod tests {
         let json = read_json_file("step_function_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            StepFunctionEvent::new(payload).expect("Failed to deserialize StepFunctionEvent");
+            StepFunctionEvent::new(&payload).expect("Failed to deserialize StepFunctionEvent");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:states:us-east-1:425362996713:stateMachine:agocsTestSF"
@@ -521,7 +524,7 @@ mod tests {
         let json = read_json_file("step_function_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            StepFunctionEvent::new(payload).expect("Failed to deserialize StepFunctionEvent");
+            StepFunctionEvent::new(&payload).expect("Failed to deserialize StepFunctionEvent");
         let carrier = event.get_carrier();
 
         let expected = HashMap::new();
@@ -648,7 +651,7 @@ mod tests {
             let payload = serde_json::from_str(&json)
                 .unwrap_or_else(|_| panic!("Failed to deserialize into Value from {file}"));
 
-            let event = StepFunctionEvent::new(payload)
+            let event = StepFunctionEvent::new(&payload)
                 .unwrap_or_else(|| panic!("Failed to deserialize StepFunctionEvent from {file}"));
 
             let span_context = event.get_span_context();
@@ -715,7 +718,7 @@ mod tests {
         let json = read_json_file("step_function_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            StepFunctionEvent::new(payload).expect("Failed to deserialize StepFunctionEvent");
+            StepFunctionEvent::new(&payload).expect("Failed to deserialize StepFunctionEvent");
 
         // Test 1: Generic mapping is used for Step Functions
         let generic_service_mapping = HashMap::from([(
@@ -751,7 +754,7 @@ mod tests {
         let json = read_json_file("step_function_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
         let event =
-            StepFunctionEvent::new(payload).expect("Failed to deserialize StepFunctionEvent");
+            StepFunctionEvent::new(&payload).expect("Failed to deserialize StepFunctionEvent");
 
         // Test 1: With generic mapping - still respects mapping
         let generic_service_mapping = HashMap::from([(

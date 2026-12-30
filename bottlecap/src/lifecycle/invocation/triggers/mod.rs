@@ -137,7 +137,7 @@ where
     records
         .iter()
         .filter_map(|record| {
-            let record: T = serde_json::from_value(record.clone()).ok()?;
+            let record = T::deserialize(record).ok()?;
             let edge_tags = record.get_dsm_edge_tags()?;
             let payload_size_bytes = record.get_payload_size_bytes();
             Some(DsmCheckpointInput {
@@ -150,7 +150,7 @@ where
 }
 
 pub trait Trigger: ServiceNameResolver {
-    fn new(payload: Value) -> Option<Self>
+    fn new(payload: &Value) -> Option<Self>
     where
         Self: Sized;
     fn is_match(payload: &Value) -> bool
@@ -263,7 +263,7 @@ macro_rules! identified_triggers {
             $vis fn from_value(payload: &Value) -> Self {
                 $(
                 if <$type>::is_match(payload) {
-                    return <$type>::new(payload.clone()).map_or(Self::$default, Self::$case);
+                    return <$type>::new(payload).map_or(Self::$default, Self::$case);
                 }
                 )+
                 Self::$default

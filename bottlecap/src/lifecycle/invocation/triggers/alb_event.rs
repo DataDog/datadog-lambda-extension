@@ -47,8 +47,8 @@ pub struct Elb {
 }
 
 impl Trigger for ALBEvent {
-    fn new(payload: Value) -> Option<Self> {
-        match serde_json::from_value(payload) {
+    fn new(payload: &Value) -> Option<Self> {
+        match Self::deserialize(payload) {
             Ok(event) => Some(event),
             Err(e) => {
                 debug!("Failed to deserialize ApplicationLoadBalancer event: {}", e);
@@ -129,7 +129,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = ALBEvent::new(payload).expect("Failed to deserialize into ALBEvent");
+        let result = ALBEvent::new(&payload).expect("Failed to deserialize into ALBEvent");
 
         let expected = ALBEvent {
             request_context: RequestContext {
@@ -174,7 +174,7 @@ mod tests {
     fn test_new_multivalue_headers() {
         let json = read_json_file("application_load_balancer_multivalue_headers.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = ALBEvent::new(payload).expect("Failed to deserialize into ALBEvent");
+        let result = ALBEvent::new(&payload).expect("Failed to deserialize into ALBEvent");
 
         assert_eq!(
             result.multi_value_headers.get("accept"),
@@ -216,7 +216,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
         let tags = event.get_tags();
         let expected = HashMap::from([
             ("http.method".to_string(), "GET".to_string()),
@@ -233,7 +233,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
         assert_eq!(
             event.get_arn("sa-east-1"),
             "arn:aws:elasticloadbalancing:us-east-1:1234567890:targetgroup/nhulston-alb-test/dcabb42f66a496e0"
@@ -244,7 +244,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -300,7 +300,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
@@ -356,7 +356,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("application_load_balancer.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
         let carrier = event.get_carrier();
 
         assert_eq!(
@@ -377,7 +377,7 @@ mod tests {
     fn test_get_carrier_multivalue_headers() {
         let json = read_json_file("application_load_balancer_multivalue_headers.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = ALBEvent::new(payload).expect("Failed to deserialize ALBEvent");
+        let event = ALBEvent::new(&payload).expect("Failed to deserialize ALBEvent");
         let carrier = event.get_carrier();
 
         assert_eq!(

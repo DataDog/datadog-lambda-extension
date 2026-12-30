@@ -151,41 +151,37 @@ fn headers_to_string_map(headers: &Value) -> HashMap<String, String> {
 }
 
 impl Trigger for MSKEvent {
-    fn new(mut payload: Value) -> Option<Self> {
+    fn new(payload: &Value) -> Option<Self> {
         // We only need one record: prefer the first one carrying Datadog trace context so we can
         // propagate the trace, falling back to the very first record otherwise. Records may be
         // delivered as a JSON object with numeric string keys; normalize to a single-element array
-        // before deserializing.
-        let chosen = payload
-            .get("records")
-            .and_then(Value::as_object)
-            .and_then(find_record_with_trace_context);
-
-        if let Some((chosen_key, chosen_record)) = chosen {
-            let records_map = payload.get_mut("records").and_then(Value::as_object_mut)?;
-            records_map.retain(|k, _| k == &chosen_key);
-            if let Some(entry) = records_map.get_mut(&chosen_key) {
-                *entry = Value::Array(vec![chosen_record]);
-            }
-        } else {
-            // Fallback: no record with Datadog trace context; normalize to the very first record
-            // without cloning the full record payload.
-            let records_map = payload.get_mut("records").and_then(Value::as_object_mut)?;
-            let first_key = records_map.keys().next()?.to_owned();
-            records_map.retain(|k, _| k == &first_key);
-            if let Some(entry) = records_map.get_mut(&first_key) {
-                match entry {
-                    Value::Array(arr) => arr.truncate(1),
-                    Value::Object(obj) => {
-                        let first_record = obj.values().next()?.clone();
-                        *entry = Value::Array(vec![first_record]);
-                    }
+        // and deserialize a copy of the event that holds only that record.
+        let records_map = payload.get("records").and_then(Value::as_object)?;
+        let (key, records) =
+            if let Some((key, record)) = find_record_with_trace_context(records_map) {
+                (key, vec![record])
+            } else {
+                let (key, group) = records_map.iter().next()?;
+                let records = match group {
+                    Value::Array(arr) => arr.iter().take(1).cloned().collect(),
+                    Value::Object(obj) => vec![obj.values().next()?.clone()],
                     _ => return None,
-                }
-            }
-        }
+                };
+                (key.clone(), records)
+            };
 
-        match serde_json::from_value::<Self>(payload) {
+        let mut event: serde_json::Map<String, Value> = payload
+            .as_object()?
+            .iter()
+            .filter(|(k, _)| *k != "records")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        event.insert(
+            "records".to_string(),
+            Value::Object(serde_json::Map::from_iter([(key, Value::Array(records))])),
+        );
+
+        match serde_json::from_value::<Self>(Value::Object(event)) {
             Ok(event) => Some(event),
             Err(e) => {
                 debug!("Failed to deserialize modified MSKEvent: {e}");
@@ -335,7 +331,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = MSKEvent::new(payload).expect("Failed to deserialize into MSKEvent");
+        let result = MSKEvent::new(&payload).expect("Failed to deserialize into MSKEvent");
 
         let record = MSKRecord {
             topic: String::from("topic1"),
@@ -376,7 +372,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -406,7 +402,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let tags = event.get_tags();
 
         let expected = HashMap::from([(
@@ -421,7 +417,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         assert_eq!(
             event.get_arn("us-east-1"),
             "arn:aws:kafka:us-east-1:123456789012:cluster/demo-cluster/751d2973-a626-431c-9d4e-d7975eb44dd7-2"
@@ -432,7 +428,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let carrier = event.get_carrier();
 
         let expected = HashMap::new();
@@ -444,7 +440,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -492,7 +488,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("msk_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
@@ -540,7 +536,7 @@ mod tests {
     fn test_new_with_headers() {
         let json = read_json_file("msk_event_with_headers.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = MSKEvent::new(payload).expect("Failed to deserialize into MSKEvent");
+        let result = MSKEvent::new(&payload).expect("Failed to deserialize into MSKEvent");
 
         let record = result
             .records
@@ -589,7 +585,7 @@ mod tests {
             }
         });
 
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let carrier = event.get_carrier();
         assert_eq!(
             carrier.get("x-datadog-trace-id").map(String::as_str),
@@ -602,7 +598,7 @@ mod tests {
     fn test_get_carrier_with_headers() {
         let json = read_json_file("msk_event_with_headers.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = MSKEvent::new(payload).expect("Failed to deserialize MSKEvent");
+        let event = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let carrier = event.get_carrier();
 
         // Datadog headers appear at indices 2-5; non-datadog headers at 0-1 are also decoded
@@ -653,7 +649,7 @@ mod tests {
             }
         });
 
-        let event = MSKEvent::new(payload).expect("Should deserialize despite no trace context");
+        let event = MSKEvent::new(&payload).expect("Should deserialize despite no trace context");
         let record = event
             .records
             .values()
@@ -686,7 +682,7 @@ mod tests {
 
         // `new` prunes to one record; the per-record checkpoints must come from
         // the full payload, not the pruned trigger.
-        let trigger = MSKEvent::new(payload.clone()).expect("Failed to deserialize MSKEvent");
+        let trigger = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let checkpoints = trigger.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 2, "expected one checkpoint per record");
@@ -738,7 +734,7 @@ mod tests {
             }
         });
 
-        let trigger = MSKEvent::new(payload.clone()).expect("Failed to deserialize MSKEvent");
+        let trigger = MSKEvent::new(&payload).expect("Failed to deserialize MSKEvent");
         let checkpoints = trigger.get_dsm_checkpoints(&payload);
 
         assert_eq!(checkpoints.len(), 3);

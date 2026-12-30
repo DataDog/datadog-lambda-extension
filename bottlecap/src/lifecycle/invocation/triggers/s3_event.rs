@@ -50,10 +50,10 @@ pub struct S3Object {
 }
 
 impl Trigger for S3Record {
-    fn new(payload: serde_json::Value) -> Option<Self> {
+    fn new(payload: &Value) -> Option<Self> {
         let records = payload.get("Records").and_then(Value::as_array);
         match records {
-            Some(records) => match serde_json::from_value::<S3Record>(records[0].clone()) {
+            Some(records) => match S3Record::deserialize(&records[0]) {
                 Ok(event) => Some(event),
                 Err(e) => {
                     debug!("Failed to deserialize S3 Record: {e}");
@@ -175,7 +175,7 @@ mod tests {
     fn test_new() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let result = S3Record::new(payload).expect("Failed to deserialize into Record");
+        let result = S3Record::new(&payload).expect("Failed to deserialize into Record");
 
         let expected = S3Record {
             event_source: String::from("aws:s3:sample:event:source"),
@@ -218,7 +218,7 @@ mod tests {
     fn test_enrich_span() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize S3Record");
+        let event = S3Record::new(&payload).expect("Failed to deserialize S3Record");
         let mut span = Span::default();
         let service_mapping = HashMap::new();
         event.enrich_span(&mut span, &service_mapping, true);
@@ -233,7 +233,7 @@ mod tests {
     fn test_get_tags() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize S3Record");
+        let event = S3Record::new(&payload).expect("Failed to deserialize S3Record");
         let tags = event.get_tags();
 
         let expected = HashMap::from([(
@@ -248,7 +248,7 @@ mod tests {
     fn test_get_arn() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize S3Record");
+        let event = S3Record::new(&payload).expect("Failed to deserialize S3Record");
         assert_eq!(event.get_arn("us-east-1"), "aws:s3:sample:event:source");
     }
 
@@ -256,7 +256,7 @@ mod tests {
     fn test_get_carrier() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize SqsRecord");
+        let event = S3Record::new(&payload).expect("Failed to deserialize SqsRecord");
         let carrier = event.get_carrier();
 
         let expected = HashMap::new();
@@ -268,7 +268,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_enabled() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize S3Record");
+        let event = S3Record::new(&payload).expect("Failed to deserialize S3Record");
 
         // Test 1: Specific mapping takes priority
         let specific_service_mapping = HashMap::from([
@@ -310,7 +310,7 @@ mod tests {
     fn test_resolve_service_name_with_representation_disabled() {
         let json = read_json_file("s3_event.json");
         let payload = serde_json::from_str(&json).expect("Failed to deserialize into Value");
-        let event = S3Record::new(payload).expect("Failed to deserialize S3Record");
+        let event = S3Record::new(&payload).expect("Failed to deserialize S3Record");
 
         // Test 1: With specific mapping - still respects mapping
         let specific_service_mapping = HashMap::from([
