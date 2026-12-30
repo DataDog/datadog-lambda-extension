@@ -1,6 +1,5 @@
 pub const PROC_NET_DEV_PATH: &str = "/proc/net/dev";
 pub const PROC_STAT_PATH: &str = "/proc/stat";
-pub const PROC_UPTIME_PATH: &str = "/proc/uptime";
 pub const PROC_PATH: &str = "/proc";
 pub const ETC_PATH: &str = "/etc/os-release";
 pub const VAR_LANG_BIN_PATH: &str = "/var/lang/bin";

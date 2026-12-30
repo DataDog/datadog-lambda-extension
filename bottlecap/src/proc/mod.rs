@@ -9,7 +9,7 @@ use std::{
 
 use constants::{
     LAMBDA_NETWORK_INTERFACE, LAMBDA_RUNTIME_NETWORK_INTERFACE, MANAGED_INSTANCE_NETWORK_INTERFACE,
-    PROC_NET_DEV_PATH, PROC_PATH, PROC_STAT_PATH, PROC_UPTIME_PATH,
+    PROC_NET_DEV_PATH, PROC_PATH, PROC_STAT_PATH,
 };
 use regex::Regex;
 use tracing::debug;
@@ -100,6 +100,8 @@ pub struct CPUData {
     pub total_user_time_ms: f64,
     pub total_system_time_ms: f64,
     pub total_idle_time_ms: f64,
+    // Sum of user through steal across all cores
+    pub total_time_ms: f64,
     pub individual_cpu_idle_times: HashMap<String, f64>,
 }
 
@@ -115,6 +117,7 @@ fn get_cpu_data_from_path(path: &str) -> Result<CPUData, io::Error> {
         total_user_time_ms: 0.0,
         total_system_time_ms: 0.0,
         total_idle_time_ms: 0.0,
+        total_time_ms: 0.0,
         individual_cpu_idle_times: HashMap::new(),
     };
 
@@ -128,20 +131,19 @@ fn get_cpu_data_from_path(path: &str) -> Result<CPUData, io::Error> {
 
         if let Some(label) = values.next() {
             if label == "cpu" {
-                // Parse CPU times for total user, system, and idle
-                let user: Option<f64> = values.next().and_then(|s| s.parse().ok());
-                values.next(); // skip "nice"
-                let system: Option<f64> = values.next().and_then(|s| s.parse().ok());
-                let idle: Option<f64> = values.next().and_then(|s| s.parse().ok());
+                // Parse user, nice, system, idle, iowait, irq, softirq, and steal. guest and guest_nice
+                // are already included in user and nice.
+                let times: Option<Vec<f64>> = values.take(8).map(|s| s.parse().ok()).collect();
 
-                match (user, system, idle) {
-                    (Some(user_val), Some(system_val), Some(idle_val)) => {
+                match times.as_deref() {
+                    Some(times @ [user_val, _, system_val, idle_val, ..]) => {
                         // Divide values by clock tick to covert to seconds, then multiply by 1000 to convert to ms
                         cpu_data.total_user_time_ms = (user_val / clktck) * 1000.0;
                         cpu_data.total_system_time_ms = (system_val / clktck) * 1000.0;
                         cpu_data.total_idle_time_ms = (idle_val / clktck) * 1000.0;
+                        cpu_data.total_time_ms = (times.iter().sum::<f64>() / clktck) * 1000.0;
                     }
-                    (_, _, _) => {
+                    _ => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Failed to parse CPU data",
@@ -179,40 +181,6 @@ fn get_cpu_data_from_path(path: &str) -> Result<CPUData, io::Error> {
     }
 
     Ok(cpu_data)
-}
-
-pub fn get_uptime() -> Result<f64, io::Error> {
-    get_uptime_from_path(PROC_UPTIME_PATH)
-}
-
-fn get_uptime_from_path(path: &str) -> Result<f64, io::Error> {
-    let file = File::open(path)?;
-    let reader = io::BufReader::new(file);
-
-    if let Some(line) = reader.lines().next() {
-        let line = line?;
-        let mut values = line.split_whitespace();
-
-        let uptime: Option<f64> = values.next().and_then(|s| s.parse().ok());
-        let idle: Option<f64> = values.next().and_then(|s| s.parse().ok());
-
-        match (uptime, idle) {
-            // Check that the file is correctly formatted (i.e. has both values)
-            // Multiply val by 1000 to convert seconds to milliseconds
-            (Some(uptime_val), Some(_idle_val)) => return Ok(uptime_val * 1000.0),
-            (_, _) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Failed to parse uptime data",
-                ));
-            }
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Uptime data not found",
-    ))
 }
 
 #[must_use]
@@ -398,6 +366,8 @@ mod tests {
         assert!((cpu_data.total_user_time_ms - 23370.0).abs() < f64::EPSILON);
         assert!((cpu_data.total_system_time_ms - 1880.0).abs() < f64::EPSILON);
         assert!((cpu_data.total_idle_time_ms - 178_380.0).abs() < f64::EPSILON);
+        // 2337 + 0 + 188 + 17838 + 8 + 0 + 16 + 181 ticks; guest columns are excluded
+        assert!((cpu_data.total_time_ms - 205_680.0).abs() < f64::EPSILON);
         assert_eq!(cpu_data.individual_cpu_idle_times.len(), 2);
         assert!(
             (*cpu_data
@@ -441,27 +411,6 @@ mod tests {
         let path = "./tests/proc/stat/nonexistent_stat";
         let cpu_data_result = get_cpu_data_from_path(path_from_root(path).as_str());
         assert!(cpu_data_result.is_err());
-    }
-
-    #[test]
-    fn test_get_uptime_data() {
-        let path = "./tests/proc/uptime/valid_uptime";
-        let uptime_data_result = get_uptime_from_path(path_from_root(path).as_str());
-        assert!(uptime_data_result.is_ok());
-        let uptime_data = uptime_data_result.unwrap();
-        assert!((uptime_data - 3_213_103_123_000.0).abs() < f64::EPSILON);
-
-        let path = "./tests/proc/uptime/invalid_data_uptime";
-        let uptime_data_result = get_uptime_from_path(path_from_root(path).as_str());
-        assert!(uptime_data_result.is_err());
-
-        let path = "./tests/proc/uptime/malformed_uptime";
-        let uptime_data_result = get_uptime_from_path(path_from_root(path).as_str());
-        assert!(uptime_data_result.is_err());
-
-        let path = "./tests/proc/uptime/nonexistent_uptime";
-        let uptime_data_result = get_uptime_from_path(path_from_root(path).as_str());
-        assert!(uptime_data_result.is_err());
     }
 
     #[test]
