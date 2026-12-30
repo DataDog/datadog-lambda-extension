@@ -45,7 +45,27 @@ enum InvocationNextProcessingMode {
     None,
 }
 
-pub fn start(
+/// The one INIT error when the proxy cannot bind. The runtime still targets
+/// that address, so the message says what breaks and why.
+fn proxy_bind_error_message(addr: &str, e: &std::io::Error) -> String {
+    const TARGET: &str = "(set by /opt/datadog_wrapper or AWS_LWA_LAMBDA_RUNTIME_API_PROXY)";
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        format!(
+            "port {addr} is in use by another process, so the Datadog Runtime API proxy did not \
+            start. The runtime still sends its Runtime API calls to {addr} {TARGET}, so they go \
+            to that other process. AppSec and proxy-based instrumentation will not work, and the \
+            function can fail if that process is not a Runtime API proxy. Bind error: {e}"
+        )
+    } else {
+        format!(
+            "the Datadog Runtime API proxy did not start on {addr}: {e}. The runtime still sends \
+            its Runtime API calls to {addr} {TARGET}, so they can fail. AppSec and proxy-based \
+            instrumentation will not work."
+        )
+    }
+}
+
+pub async fn start(
     aws_config: Arc<AwsConfig>,
     invocation_processor_handle: InvocationProcessorHandle,
     appsec_processor: Option<Arc<Mutex<AppSecProcessor>>>,
@@ -53,6 +73,10 @@ pub fn start(
     dsm_consume_enabled: bool,
 ) -> Result<CancellationToken, Box<dyn std::error::Error>> {
     let socket = get_proxy_socket_address(aws_config.aws_lwa_proxy_lambda_runtime_api.as_ref());
+    // Bind here, so a taken port is a returned error, not a panic in the server task.
+    let server = TcpListener::bind(&socket)
+        .await
+        .map_err(|e| proxy_bind_error_message(&socket.to_string(), &e))?;
     let shutdown_token = CancellationToken::new();
 
     let mut connector = HttpConnector::new();
@@ -77,15 +101,14 @@ pub fn start(
     let tasks_clone = tasks.clone();
     let shutdown_token_clone = shutdown_token.clone();
     tokio::spawn(async move {
-        let server = TcpListener::bind(&socket)
-            .await
-            .expect("Failed to bind socket");
         let router = make_router(state);
         debug!("PROXY | Starting API runtime proxy on {socket}");
-        axum::serve(server, router)
+        if let Err(e) = axum::serve(server, router)
             .with_graceful_shutdown(graceful_shutdown(tasks_clone, shutdown_token_clone))
             .await
-            .expect("Failed to start API runtime proxy");
+        {
+            error!("PROXY | API runtime proxy stopped: {e}");
+        }
     });
 
     Ok(shutdown_token)
@@ -594,6 +617,88 @@ mod tests {
         );
     }
 
+    fn spawn_invocation_processor(
+        config: &Arc<Config>,
+        aws_config: &Arc<AwsConfig>,
+        propagator: &Arc<DatadogCompositePropagator>,
+    ) -> InvocationProcessorHandle {
+        let tags_provider = Arc::new(Provider::new(
+            Arc::clone(config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (service, metrics_aggregator) =
+            AggregatorService::new(EMPTY_TAGS, 1024).expect("failed to create aggregator service");
+        tokio::spawn(service.run());
+
+        let (durable_context_tx, _durable_context_rx) = tokio::sync::mpsc::channel(1);
+        let (invocation_processor_handle, invocation_processor_service) =
+            InvocationProcessorService::new(
+                tags_provider,
+                Arc::clone(config),
+                Arc::clone(aws_config),
+                metrics_aggregator,
+                Arc::clone(propagator),
+                durable_context_tx,
+                None,
+            );
+        tokio::spawn(async move {
+            invocation_processor_service.run().await;
+        });
+        invocation_processor_handle
+    }
+
+    #[test]
+    fn bind_error_message_names_a_port_conflict_only_for_addr_in_use() {
+        let in_use = proxy_bind_error_message(
+            "0.0.0.0:9000",
+            &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+        );
+        assert!(
+            in_use.starts_with("port 0.0.0.0:9000 is in use by another process"),
+            "{in_use}"
+        );
+
+        let denied = proxy_bind_error_message(
+            "0.0.0.0:9000",
+            &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(
+            denied.starts_with("the Datadog Runtime API proxy did not start on 0.0.0.0:9000: "),
+            "{denied}"
+        );
+        assert!(!denied.contains("in use"), "{denied}");
+        assert!(
+            denied.contains("AppSec and proxy-based instrumentation will not work"),
+            "{denied}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_returns_error_when_port_is_taken() {
+        let held = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = held.local_addr().expect("local_addr").to_string();
+
+        let config = Arc::new(Config::default());
+        let aws_config = Arc::new(test_aws_config(Some(addr.clone())));
+        let propagator = Arc::new(DatadogCompositePropagator::new(Arc::clone(&config)));
+        let handle = spawn_invocation_processor(&config, &aws_config, &propagator);
+
+        let result = start(aws_config, handle, None, propagator, false).await;
+        let error = result.expect_err("the port is taken").to_string();
+        assert!(
+            error.starts_with(&format!(
+                "port {addr} is in use by another process, so the Datadog Runtime API proxy \
+                did not start. The runtime still sends its Runtime API calls to {addr} "
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("AppSec and proxy-based instrumentation will not work"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_invocation_cycles_keep_join_set_bounded() {
         // A fake Lambda Runtime API that serves one event per `next` call.
@@ -710,35 +815,12 @@ mod tests {
         });
 
         let config = Arc::new(Config::default());
-        let tags_provider = Arc::new(Provider::new(
-            Arc::clone(&config),
-            LAMBDA_RUNTIME_SLUG.to_string(),
-            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
-        ));
-        let (service, handle) =
-            AggregatorService::new(EMPTY_TAGS, 1024).expect("failed to create aggregator service");
-
-        tokio::spawn(service.run());
-
-        let metrics_aggregator = handle;
         let mut aws_config_data = test_aws_config(Some(aws_lwa_lambda_runtime_api.to_string()));
         aws_config_data.runtime_api = aws_lambda_runtime_api.to_string();
         let aws_config = Arc::new(aws_config_data);
         let propagator = Arc::new(DatadogCompositePropagator::new(Arc::clone(&config)));
-        let (durable_context_tx, _durable_context_rx) = tokio::sync::mpsc::channel(1);
-        let (invocation_processor_handle, invocation_processor_service) =
-            InvocationProcessorService::new(
-                Arc::clone(&tags_provider),
-                Arc::clone(&config),
-                Arc::clone(&aws_config),
-                metrics_aggregator,
-                Arc::clone(&propagator),
-                durable_context_tx,
-                None,
-            );
-        tokio::spawn(async move {
-            invocation_processor_service.run().await;
-        });
+        let invocation_processor_handle =
+            spawn_invocation_processor(&config, &aws_config, &propagator);
 
         let appsec_processor = match AppSecProcessor::new(&config) {
             Ok(p) => Some(Arc::new(TokioMutex::new(p))),
@@ -758,6 +840,7 @@ mod tests {
             propagator,
             config.ext.dsm_consume_enabled,
         )
+        .await
         .expect("Failed to start API runtime proxy");
         let https = HttpConnector::new();
         let client = Client::builder(hyper_util::rt::TokioExecutor::new())
