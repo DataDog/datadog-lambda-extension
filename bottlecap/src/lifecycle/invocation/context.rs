@@ -25,14 +25,6 @@ pub struct Context {
     /// Known as the `aws.lambda` span.
     pub invocation_span: Span,
     pub runtime_done_received: bool,
-    /// The span used as placeholder for the invocation span by the tracer.
-    ///
-    /// In the tracer, this is created in order to have all children spans parented
-    /// to a single span. This is useful when we reparent the tracer span children to
-    /// the invocation span.
-    ///
-    /// This span is filtered out during chunk processing.
-    pub tracer_span: Option<Span>,
     /// The span representing the cold start of the Lambda sandbox.
     ///
     /// This span is only present if the function is being invoked for the first time.
@@ -111,7 +103,6 @@ impl Default for Context {
             runtime_done_received: false,
             cold_start_span: None,
             snapstart_restore_span: None,
-            tracer_span: None,
             extracted_span_context: None,
             oom_emitted: false,
             client_computed_stats: false,
@@ -569,8 +560,6 @@ impl ContextBuffer {
                 .invocation_span
                 .metrics
                 .extend(tracer_span.metrics.clone());
-
-            context.tracer_span = Some(tracer_span.clone());
         } else {
             debug!("Could not add tracer span - context not found");
         }
