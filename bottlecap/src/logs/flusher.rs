@@ -336,6 +336,8 @@ impl LogsFlusher {
 
     fn encode(&self, data: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut encoder = Encoder::new(Vec::new(), self.config.logs_config_compression_level)?;
+        // A known input size lets zstd size its window and tables to the batch.
+        encoder.set_pledged_src_size(Some(data.len() as u64))?;
         encoder.write_all(data)?;
         encoder.finish().map_err(|e| Box::new(e) as Box<dyn Error>)
     }
