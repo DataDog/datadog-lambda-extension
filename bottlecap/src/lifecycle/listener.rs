@@ -18,7 +18,6 @@ use datadog_opentelemetry::propagation::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::{net::TcpListener, task::JoinSet};
@@ -34,7 +33,7 @@ use crate::{
 const HELLO_PATH: &str = "/lambda/hello";
 const START_INVOCATION_PATH: &str = "/lambda/start-invocation";
 const END_INVOCATION_PATH: &str = "/lambda/end-invocation";
-const AGENT_PORT: usize = 8124;
+const AGENT_PORT: u16 = 8124;
 // Lambda's maximum synchronous invocation payload size
 // reference: https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html
 const LAMBDA_INVOCATION_MAX_PAYLOAD: usize = 6 * 1024 * 1024;
@@ -77,11 +76,19 @@ impl Listener {
         self.shutdown_token.clone()
     }
 
-    pub async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let port = u16::try_from(AGENT_PORT).expect("AGENT_PORT is too large");
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let listener = TcpListener::bind(&addr).await?;
+    /// Binds the lifecycle API port. Connections are accepted (and queued)
+    /// from here on, before the listener serves.
+    ///
+    /// The extension calls this before it registers: Lambda starts the runtime
+    /// once every extension has registered, and datadog-lambda-go calls
+    /// `/lambda/hello` during its init.
+    pub fn bind() -> std::io::Result<TcpListener> {
+        crate::http::bind_loopback(AGENT_PORT)
+    }
 
+    /// Serves on a listener from [`Listener::bind`].
+    pub async fn start(&self, listener: TcpListener) -> Result<(), Box<dyn std::error::Error>> {
+        let addr = listener.local_addr()?;
         let tasks = Arc::new(Mutex::new(JoinSet::new()));
         let state: ListenerState = (
             self.invocation_processor_handle.clone(),
