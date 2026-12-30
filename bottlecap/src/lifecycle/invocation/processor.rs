@@ -319,7 +319,7 @@ impl Processor {
                 request_id
             );
             self.process_on_universal_instrumentation_start(
-                request_id,
+                request_id.clone(),
                 buffered_event.headers,
                 buffered_event.payload_value,
             );
@@ -328,9 +328,17 @@ impl Processor {
             if let Some((headers, payload_value)) =
                 self.context_buffer.pair_invoke_event(&request_id)
             {
-                self.process_on_universal_instrumentation_start(request_id, headers, payload_value);
+                self.process_on_universal_instrumentation_start(
+                    request_id.clone(),
+                    headers,
+                    payload_value,
+                );
             }
         }
+
+        // Merge a tracer span that arrived before this context existed, after the start
+        // event so its tags win as they do when it arrives in order.
+        self.context_buffer.add_pending_tracer_span(&request_id);
     }
 
     /// Flushes the metric held back by `on_invoke_event`, if any.
@@ -2592,6 +2600,32 @@ mod tests {
             entry.is_none(),
             "Expected no durable_function:true tag when runtime_version is None"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tracer_span_before_invoke_event_is_merged() {
+        let mut processor = setup();
+        let request_id = "req-1".to_string();
+
+        // After a thaw the tracer can send its span before the Invoke event is processed.
+        let mut tracer_span = Span::default();
+        tracer_span
+            .meta
+            .insert("request_id".to_string(), request_id.clone());
+        tracer_span
+            .meta
+            .insert("language".to_string(), "jvm".to_string());
+        processor.add_tracer_span(&tracer_span, true);
+
+        processor.on_invoke_event(request_id.clone());
+
+        let context = processor.context_buffer.get(&request_id).unwrap();
+        assert_eq!(
+            context.invocation_span.meta.get("language"),
+            Some(&"jvm".to_string())
+        );
+        assert!(context.tracer_span.is_some());
+        assert!(context.client_computed_stats);
     }
 
     #[tokio::test]

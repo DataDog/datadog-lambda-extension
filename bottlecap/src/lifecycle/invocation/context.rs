@@ -157,6 +157,10 @@ pub struct ContextBuffer {
     universal_instrumentation_end_events_with_id:
         HashMap<String, UniversalInstrumentationDataWithRequestId>,
     pub sorted_reparenting_info: VecDeque<ReparentingInfo>,
+    /// Tracer spans that arrived before their invocation's context was created, with their
+    /// `client_computed_stats` flag. After a thaw the tracer can send its span before the
+    /// extension handles the Invoke event or `PlatformStart`.
+    pending_tracer_spans: HashMap<String, (Span, bool)>,
 }
 
 struct UniversalInstrumentationData {
@@ -193,6 +197,7 @@ impl ContextBuffer {
             universal_instrumentation_start_events_with_id: HashMap::with_capacity(capacity),
             universal_instrumentation_end_events_with_id: HashMap::with_capacity(capacity),
             sorted_reparenting_info: VecDeque::with_capacity(capacity),
+            pending_tracer_spans: HashMap::with_capacity(capacity),
         }
     }
 
@@ -571,8 +576,21 @@ impl ContextBuffer {
                 .extend(tracer_span.metrics.clone());
 
             context.tracer_span = Some(tracer_span.clone());
+        } else if self.pending_tracer_spans.len() < self.buffer.capacity() {
+            debug!("Context not found, holding tracer span for request_id: {request_id}");
+            self.pending_tracer_spans.insert(
+                request_id.clone(),
+                (tracer_span.clone(), client_computed_stats),
+            );
         } else {
             debug!("Could not add tracer span - context not found");
+        }
+    }
+
+    /// Adds the tracer span held by `add_tracer_span` for `request_id`, if any, to its `Context`.
+    pub fn add_pending_tracer_span(&mut self, request_id: &String) {
+        if let Some((span, client_computed_stats)) = self.pending_tracer_spans.remove(request_id) {
+            self.add_tracer_span(request_id, &span, client_computed_stats);
         }
     }
 
