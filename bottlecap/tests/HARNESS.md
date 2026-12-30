@@ -29,7 +29,7 @@ a test whose expected behavior is a design choice, not a plain bug.
 | `tests/fault_injection_test.rs` | Intake faults: a 503 storm, an oversized trace, a response cut off mid-body. |
 | `tests/config_robustness_test.rs` | Wrong-typed config values. |
 | `tests/port_conflict_test.rs` | Another process holds port 8124 or 8126. |
-| `tests/proxy_tls_test.rs` | `DD_PROXY_HTTPS` + `DD_TLS_CERT_FILE`: a trace reaches a private-CA HTTPS intake through a CONNECT proxy (a TLS front over `FaultIntake`, a CONNECT proxy that only tunnels to it). |
+| `tests/proxy_tls_test.rs` | `DD_PROXY_HTTPS` + `DD_TLS_CERT_FILE`: a trace and metrics reach a private-CA HTTPS intake through a CONNECT proxy (a TLS front over `FaultIntake`, a CONNECT proxy that only tunnels to it); with `DD_SKIP_SSL_VALIDATION`, metrics reach it without the CA and an unloadable cert file is ignored. |
 | `.config/nextest.toml` | `fixed-ports` test group (`max-threads = 1`) for these binaries. |
 
 ## Write a new fault test in 10 lines

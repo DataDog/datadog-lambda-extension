@@ -100,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
     // Fail before binding anything so a misconfigured harness errors out
     // instead of listening on the wrong port.
     let receiver_port = receiver_port_from_env()?;
+    bottlecap::fips::prepare_client_provider()?;
 
     // Outside Lambda every `AwsConfig` field falls back via `unwrap_or_default()`,
     // so loading from env is safe with no AWS env vars set. The struct is only

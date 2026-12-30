@@ -1,3 +1,9 @@
 disallowed-methods = [
   { path = "reqwest::Client::builder", reason = "prefer the FIPS-compatible adapter", replacement = "datadog_fips::reqwest_adapter::create_reqwest_client_builder" },
+  { path = "reqwest::ClientBuilder::add_root_certificate", reason = "ignored in FIPS builds; use datadog_fips::reqwest_adapter::TlsOptions" },
+  { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", reason = "ignored in FIPS builds; use datadog_fips::reqwest_adapter::TlsOptions" },
+  { path = "reqwest::ClientBuilder::danger_accept_invalid_hostnames", reason = "ignored in FIPS builds" },
+  { path = "reqwest::ClientBuilder::use_rustls_tls", reason = "replaces the FIPS TLS config" },
+  { path = "reqwest::ClientBuilder::use_preconfigured_tls", reason = "replaces the FIPS TLS config" },
+  { path = "reqwest::ClientBuilder::use_native_tls", reason = "replaces the FIPS TLS config", allow-invalid = true },
 ]

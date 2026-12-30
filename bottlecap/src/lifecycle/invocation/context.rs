@@ -769,6 +769,7 @@ mod tests {
         let enhanced_metric_data = Some(EnhancedMetricData {
             network_offset,
             cpu_offset,
+            start_time: tokio::time::Instant::now(),
         });
 
         buffer.add_enhanced_metric_data(&request_id, enhanced_metric_data.clone());

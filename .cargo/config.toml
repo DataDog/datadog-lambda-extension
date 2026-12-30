@@ -1,3 +1,11 @@
 [alias]
 license = "dd-rust-license-tool check"
 format = "fmt --all && clippy --workspace --all-features --fix"
+
+[env]
+# Seed aws-lc's random number generator from the OS (plus RNDR where the CPU has it)
+# instead of CPU jitter entropy. The jitter self-test and first seed cost ~23 ms of CPU
+# on the first TLS handshake, which lands on the first invocation after a cold start.
+# ring, which this replaced, also seeds from the OS. Read only by aws-lc-sys, so the
+# FIPS build (aws-lc-fips-sys) is unaffected.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
