@@ -34,6 +34,35 @@ fn trace_retry_strategy() -> RetryStrategy {
     )
 }
 
+/// How a trace payload send ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Delivered,
+    Retryable,
+    Permanent,
+}
+
+/// Classifies a send by its final HTTP status. `None` is a network error or
+/// a timeout. libdatadog returns an HTTP error status as `Ok(response)`.
+fn classify(status: Option<http::StatusCode>) -> SendOutcome {
+    let Some(status) = status else {
+        return SendOutcome::Retryable;
+    };
+    match status.as_u16() {
+        200..=299 => SendOutcome::Delivered,
+        501 => SendOutcome::Permanent,
+        408 | 425 | 429 | 500..=599 => SendOutcome::Retryable,
+        _ => SendOutcome::Permanent,
+    }
+}
+
+#[derive(Default)]
+struct SendReport {
+    delivered: usize,
+    dropped: usize,
+    retry: Vec<SendData>,
+}
+
 pub struct TraceFlusher {
     pub aggregator_handle: AggregatorHandle,
     pub config: Arc<Config>,
@@ -106,10 +135,10 @@ impl TraceFlusher {
                     "TRACES | Retrying to send {} previously failed batches",
                     traces.len()
                 );
-                let retry_result = Self::send_traces(traces, http_client.clone()).await;
-                if retry_result.is_some() {
+                let retry = Self::send_traces(traces, http_client.clone()).await.retry;
+                if !retry.is_empty() {
                     // Still failed, return to retry later
-                    return retry_result;
+                    return Some(retry);
                 }
             }
         }
@@ -160,18 +189,21 @@ impl TraceFlusher {
                     })
                     .collect();
                 let client_clone = http_client.clone();
-                batch_tasks
-                    .spawn(async move { Self::send_traces(additional_traces, client_clone).await });
+                batch_tasks.spawn(async move {
+                    Self::send_traces(additional_traces, client_clone)
+                        .await
+                        .retry
+                });
             }
 
             // Send to PRIMARY endpoint (moves traces into the task).
             let traces: Vec<_> = traces_with_tags.into_iter().map(|(t, _)| t).collect();
             let client_clone = http_client.clone();
-            batch_tasks.spawn(async move { Self::send_traces(traces, client_clone).await });
+            batch_tasks.spawn(async move { Self::send_traces(traces, client_clone).await.retry });
         }
         // Collect failed traces from all endpoints (primary + additional).
         while let Some(result) = batch_tasks.join_next().await {
-            if let Ok(Some(mut failed)) = result {
+            if let Ok(mut failed) = result {
                 failed_batch.append(&mut failed);
             }
         }
@@ -185,38 +217,186 @@ impl TraceFlusher {
 
     /// Sends traces to the Datadog intake endpoint using the provided HTTP client.
     ///
-    /// Each `SendData` is sent to its own configured target endpoint.
-    /// Returns the traces back (by value) if there was an error sending them (for retry).
-    async fn send_traces(traces: Vec<SendData>, http_client: HttpClient) -> Option<Vec<SendData>> {
+    /// Each `SendData` is sent to its own configured target endpoint. The report
+    /// holds only the payloads that failed with a retryable error.
+    async fn send_traces(traces: Vec<SendData>, http_client: HttpClient) -> SendReport {
+        let mut report = SendReport::default();
         if traces.is_empty() {
-            return None;
+            return report;
         }
         let start = tokio::time::Instant::now();
         let coalesced_traces = trace_utils::coalesce_send_data(traces);
         tokio::task::yield_now().await;
         debug!("TRACES | Flushing {} traces", coalesced_traces.len());
 
-        for trace in &coalesced_traces {
+        let mut last_retryable = String::new();
+        let mut last_permanent = String::new();
+        for trace in coalesced_traces {
             let result = trace.send(&http_client).await;
-
-            if let Err(e) = &result.last_result {
-                error!(
-                    "TRACES | Request failed after {} attempts ({} timeouts, {} network errors, {} status code errors): {e:?}",
-                    result.requests_count,
-                    result.errors_timeout,
-                    result.errors_network,
-                    result.errors_status_code,
-                );
-                return Some(coalesced_traces);
+            let status = result.last_result.as_ref().ok().map(http::Response::status);
+            match classify(status) {
+                SendOutcome::Delivered => {
+                    report.delivered += 1;
+                    debug!(
+                        "TRACES | Successfully sent trace ({} attempts, {} bytes)",
+                        result.requests_count, result.bytes_sent,
+                    );
+                }
+                SendOutcome::Retryable => {
+                    last_retryable = match &result.last_result {
+                        Ok(response) => response.status().to_string(),
+                        Err(e) => format!("{e:?}"),
+                    };
+                    report.retry.push(trace);
+                }
+                SendOutcome::Permanent => {
+                    last_permanent = status.map(|s| s.to_string()).unwrap_or_default();
+                    report.dropped += 1;
+                }
             }
-
-            debug!(
-                "TRACES | Successfully sent trace ({} attempts, {} bytes)",
-                result.requests_count, result.bytes_sent,
-            );
         }
 
-        debug!("TRACES | Flushing took {} ms", start.elapsed().as_millis());
-        None
+        if !report.retry.is_empty() {
+            error!(
+                "TRACES | {} payloads failed with a retryable error, last: {last_retryable}",
+                report.retry.len()
+            );
+        }
+        if report.dropped > 0 {
+            error!(
+                "TRACES | Dropped {} payloads on a permanent intake error, last: {last_permanent}",
+                report.dropped
+            );
+        }
+        debug!(
+            "TRACES | Sent {} payloads in {} ms",
+            report.delivered,
+            start.elapsed().as_millis()
+        );
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::traces::http_client::create_client;
+    use crate::traces::trace_flusher::{SendOutcome, TraceFlusher, classify, trace_retry_strategy};
+    use httpmock::prelude::*;
+    use libdd_common::Endpoint;
+    use libdd_trace_protobuf::pb;
+    use libdd_trace_utils::{
+        send_data::SendData, trace_utils::TracerHeaderTags, tracer_payload::TracerPayloadCollection,
+    };
+    use std::str::FromStr;
+
+    const PATH: &str = "/api/v0.2/traces";
+
+    fn send_data(url: &str) -> SendData {
+        let endpoint = Endpoint {
+            url: hyper::Uri::from_str(url).expect("valid URI"),
+            api_key: Some("test-api-key".into()),
+            timeout_ms: 2_000,
+            test_token: None,
+            use_system_resolver: false,
+        };
+        let mut data = SendData::new(
+            1,
+            TracerPayloadCollection::V07(vec![pb::TracerPayload::default()]),
+            TracerHeaderTags::default(),
+            &endpoint,
+        );
+        data.set_retry_strategy(trace_retry_strategy());
+        data
+    }
+
+    fn intake(status: u16) -> MockServer {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path(PATH);
+            then.status(status);
+        });
+        server
+    }
+
+    #[test]
+    fn classify_follows_retry_classes() {
+        let cases = [
+            (Some(200), SendOutcome::Delivered),
+            (Some(202), SendOutcome::Delivered),
+            (Some(408), SendOutcome::Retryable),
+            (Some(425), SendOutcome::Retryable),
+            (Some(429), SendOutcome::Retryable),
+            (Some(500), SendOutcome::Retryable),
+            (Some(503), SendOutcome::Retryable),
+            (Some(501), SendOutcome::Permanent),
+            (Some(400), SendOutcome::Permanent),
+            (Some(401), SendOutcome::Permanent),
+            (Some(403), SendOutcome::Permanent),
+            (Some(413), SendOutcome::Permanent),
+            (None, SendOutcome::Retryable),
+        ];
+        for (code, expected) in cases {
+            let status = code.map(|c| http::StatusCode::from_u16(c).expect("valid code"));
+            assert_eq!(classify(status), expected, "status {code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redrives_only_the_payload_that_got_a_503() {
+        let ok = intake(202);
+        let failing = intake(503);
+        let client = create_client(None, None, false).expect("client should build");
+
+        let report = TraceFlusher::send_traces(
+            vec![send_data(&ok.url(PATH)), send_data(&failing.url(PATH))],
+            client,
+        )
+        .await;
+
+        assert_eq!(report.delivered, 1);
+        assert_eq!(report.dropped, 0);
+        assert_eq!(report.retry.len(), 1);
+        assert_eq!(
+            report.retry[0].get_target().url.to_string(),
+            failing.url(PATH)
+        );
+    }
+
+    #[tokio::test]
+    async fn retryable_and_permanent_statuses() {
+        let client = create_client(None, None, false).expect("client should build");
+        for (status, delivered, dropped, retry) in [
+            (200, 1, 0, 0),
+            (202, 1, 0, 0),
+            (429, 0, 0, 1),
+            (400, 0, 1, 0),
+            (403, 0, 1, 0),
+        ] {
+            let server = intake(status);
+            let report =
+                TraceFlusher::send_traces(vec![send_data(&server.url(PATH))], client.clone()).await;
+            assert_eq!(report.delivered, delivered, "status {status}");
+            assert_eq!(report.dropped, dropped, "status {status}");
+            assert_eq!(report.retry.len(), retry, "status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_error_is_retryable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let client = create_client(None, None, false).expect("client should build");
+
+        let report = TraceFlusher::send_traces(
+            vec![send_data(&format!("http://127.0.0.1:{port}{PATH}"))],
+            client,
+        )
+        .await;
+
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.retry.len(), 1);
     }
 }
