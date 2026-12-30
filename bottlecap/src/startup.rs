@@ -53,6 +53,7 @@ pub struct TraceAgentPipeline {
     pub shutdown_token: CancellationToken,
     pub stats_concentrator: StatsConcentratorHandle,
     pub trace_aggregator_handle: TraceAggregatorHandle,
+    pub ingest_barrier: trace_agent::IngestBarrier,
 }
 
 fn build_tag_replace_rules(config: &Config) -> Vec<ReplaceRule> {
@@ -220,6 +221,7 @@ pub fn build_trace_agent(
         shutdown_token: trace_agent.shutdown_token(),
         stats_concentrator: stats_concentrator_handle,
         trace_aggregator_handle,
+        ingest_barrier: trace_agent.ingest_barrier(),
     };
 
     (trace_agent, pipeline)

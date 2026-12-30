@@ -1,6 +1,6 @@
 //! `FlushingService` for coordinating flush operations across multiple flusher types.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tracing::{debug, error};
 
@@ -13,8 +13,11 @@ use crate::flushing::handles::{FlushHandles, MetricsRetryBatch};
 use crate::logs::flusher::LogsFlusher;
 use crate::traces::{
     proxy_flusher::Flusher as ProxyFlusher, stats_flusher::StatsFlusher,
-    trace_flusher::TraceFlusher,
+    trace_agent::IngestBarrier, trace_flusher::TraceFlusher,
 };
+
+/// Normally the wait takes microseconds. The limit keeps sustained ingest from delaying `/next`.
+const INGEST_BARRIER_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Service for coordinating flush operations across all flusher types.
 ///
@@ -38,6 +41,9 @@ pub struct FlushingService {
     // Metrics aggregator handle for getting data to flush
     metrics_aggr_handle: MetricsAggregatorHandle,
 
+    /// Lets a blocking flush wait for traces and stats still queued for the aggregators.
+    ingest_barrier: IngestBarrier,
+
     // Pending flush handles
     handles: FlushHandles,
 }
@@ -45,6 +51,7 @@ pub struct FlushingService {
 impl FlushingService {
     /// Creates a new `FlushingService` with the given flushers.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         logs_flusher: LogsFlusher,
         trace_flusher: Arc<TraceFlusher>,
@@ -53,6 +60,7 @@ impl FlushingService {
         metrics_flushers: Arc<Vec<MetricsFlusher>>,
         metrics_aggr_handle: MetricsAggregatorHandle,
         dsm_processor: Option<Arc<crate::traces::data_streams::DsmProcessor>>,
+        ingest_barrier: IngestBarrier,
     ) -> Self {
         Self {
             logs_flusher,
@@ -62,6 +70,7 @@ impl FlushingService {
             metrics_flushers,
             dsm_processor,
             metrics_aggr_handle,
+            ingest_barrier,
             handles: FlushHandles::new(),
         }
     }
@@ -325,6 +334,13 @@ impl FlushingService {
     /// redrive them, so the return value is the only signal that data was
     /// drained without reaching the intake.
     async fn flush_blocking_inner(&self, force_stats: bool) -> bool {
+        // Without this, the flush can miss the `aws.lambda` span sent just before it.
+        match tokio::time::timeout(INGEST_BARRIER_TIMEOUT, self.ingest_barrier.wait()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("FLUSHING_SERVICE | {e}"),
+            Err(_) => debug!("FLUSHING_SERVICE | Timed out waiting for queued traces and stats"),
+        }
+
         // A failed handle means the aggregator task is gone and its buffered
         // metrics are lost, so report them as undelivered and continue with an
         // empty response rather than panicking: the release profile uses
@@ -404,5 +420,92 @@ impl std::fmt::Debug for FlushingService {
         f.debug_struct("FlushingService")
             .field("handles", &self.handles)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+
+    use dogstatsd::{
+        aggregator::AggregatorService as MetricsAggregatorService, api_key::ApiKeyFactory,
+        metric::EMPTY_TAGS,
+    };
+    use libdd_common::Endpoint;
+    use libdd_trace_utils::{
+        send_data::SendDataBuilder, trace_utils::TracerHeaderTags,
+        tracer_payload::TracerPayloadCollection,
+    };
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::{
+        LAMBDA_RUNTIME_SLUG,
+        config::Config,
+        lifecycle::invocation::processor_service::InvocationProcessorHandle,
+        logs::aggregator_service::AggregatorService as LogsAggregatorService,
+        startup::build_trace_agent,
+        tags::provider::Provider,
+        traces::{proxy_aggregator, trace_aggregator::SendDataBuilderInfo},
+    };
+
+    /// A payload sent just before a blocking flush is part of that flush. On this
+    /// single-threaded runtime the forwarder task cannot run until the flush yields, and the
+    /// stopped metrics aggregator keeps the flush from yielding before it reads the traces.
+    #[tokio::test]
+    async fn blocking_flush_includes_traces_still_queued_for_the_aggregator() {
+        let config = Arc::new(Config::default());
+        let api_key_factory = Arc::new(ApiKeyFactory::new("test-key"));
+        let client = crate::http::get_client(&config);
+        let tags_provider = Arc::new(Provider::new(
+            Arc::clone(&config),
+            LAMBDA_RUNTIME_SLUG.to_string(),
+            &HashMap::from([("function_arn".to_string(), "test-arn".to_string())]),
+        ));
+        let (_trace_agent, pipeline) = build_trace_agent(
+            &config,
+            &api_key_factory,
+            &tags_provider,
+            InvocationProcessorHandle::noop(),
+            None,
+            &client,
+            Arc::new(Mutex::new(proxy_aggregator::Aggregator::default())),
+            None,
+        );
+        let (logs_service, logs_handle) = LogsAggregatorService::default();
+        tokio::spawn(logs_service.run());
+        let (_, metrics_handle) = MetricsAggregatorService::new(EMPTY_TAGS, 1).unwrap();
+        let service = FlushingService::new(
+            LogsFlusher::new(api_key_factory, logs_handle, config, client),
+            pipeline.trace_flusher,
+            pipeline.stats_flusher,
+            pipeline.proxy_flusher,
+            Arc::new(Vec::new()),
+            metrics_handle,
+            None,
+            pipeline.ingest_barrier,
+        );
+
+        let tags = TracerHeaderTags::default();
+        let payload = SendDataBuilder::new(
+            1,
+            TracerPayloadCollection::V07(Vec::new()),
+            tags.clone(),
+            &Endpoint::from_slice("http://127.0.0.1:1"),
+        );
+        pipeline
+            .trace_tx
+            .send(SendDataBuilderInfo::new(payload, 1, tags.into()))
+            .await
+            .unwrap();
+        service.flush_blocking().await;
+
+        let left_behind = pipeline
+            .trace_aggregator_handle
+            .get_batches()
+            .await
+            .unwrap();
+        assert!(left_behind.is_empty(), "the flush missed the queued trace");
     }
 }

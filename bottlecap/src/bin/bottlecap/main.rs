@@ -465,6 +465,7 @@ async fn extension_loop_active(
         shutdown_token: trace_agent_shutdown_token,
         stats_concentrator,
         trace_aggregator_handle,
+        ingest_barrier,
     } = bottlecap::startup::start_trace_agent(
         config,
         &api_key_factory,
@@ -571,6 +572,7 @@ async fn extension_loop_active(
                 metrics_flushers_clone,
                 metrics_aggr_handle_clone,
                 dsm_processor_clone,
+                ingest_barrier,
             );
 
             loop {
@@ -746,6 +748,7 @@ async fn extension_loop_active(
         Arc::clone(&metrics_flushers),
         metrics_aggregator_handle.clone(),
         dsm_processor.clone(),
+        ingest_barrier,
     );
     handle_next_invocation(next_lambda_response, &invocation_processor_handle).await;
     loop {
