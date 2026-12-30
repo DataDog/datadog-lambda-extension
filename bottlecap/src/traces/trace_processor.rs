@@ -615,6 +615,9 @@ fn is_internal_address(address: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait TraceProcessor {
+    /// Returns the payload to send, if any is left after sampling, and the pre-sampling
+    /// payloads for extension-side stats. The second is empty unless the extension computes
+    /// stats for this request.
     fn process_traces(
         &self,
         config: Arc<config::Config>,
@@ -679,9 +682,14 @@ impl TraceProcessor for ServerlessTraceProcessor {
         // Clone inner V07 payloads for stats generation (TracerPayload is Clone,
         // but TracerPayloadCollection is not).
         // This clone is done BEFORE filtering so stats always include sampled-out traces.
+        // Only extension-side stats read it, so the other owners get an empty collection.
         let payloads_for_stats = match &payload {
             TracerPayloadCollection::V07(payloads) => {
-                TracerPayloadCollection::V07(payloads.clone())
+                TracerPayloadCollection::V07(if stats_computed_by == StatsComputedBy::Extension {
+                    payloads.clone()
+                } else {
+                    Vec::new()
+                })
             }
             other => {
                 error!("TRACE_PROCESSOR | Unexpected payload type for stats: {other:?}");
@@ -1626,8 +1634,9 @@ mod tests {
 
     /// Verifies that `process_traces` filters sampled-out chunks from the backend
     /// payload whenever stats are computed before the backend, by either the tracer
-    /// or the extension, while preserving them in the stats collection. The
-    /// backend-owned stats path preserves its existing forwarding behavior.
+    /// or the extension, while preserving them in the stats collection when the
+    /// extension computes stats. The backend-owned stats path preserves its existing
+    /// forwarding behavior.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn test_process_traces_filters_sampled_out_chunks() {
@@ -1657,12 +1666,20 @@ mod tests {
                 processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
             let payload_info = payload_info.expect("expected Some payload");
 
-            // Stats collection must include all three traces
+            // Extension-side stats must see all three traces. No other owner reads them.
+            let expected_stats_span_count =
+                if StatsComputedBy::resolve(compute_on_extension, client_computed_stats)
+                    == StatsComputedBy::Extension
+                {
+                    3
+                } else {
+                    0
+                };
             let stats_span_count = trace_spans(&stats_collection).count();
             assert_eq!(
-                stats_span_count, 3,
-                "stats must include all traces (compute_on_extension={compute_on_extension}, \
-                 client_computed_stats={client_computed_stats})"
+                stats_span_count, expected_stats_span_count,
+                "compute_on_extension={compute_on_extension}, \
+                 client_computed_stats={client_computed_stats}"
             );
 
             let backend_send_data = payload_info.builder.build();
@@ -1707,7 +1724,19 @@ mod tests {
 
             let (payload_info, stats) =
                 processor.process_traces(config, tags_provider, header_tags, traces, 0, None);
-            assert_eq!(trace_spans(&stats).count(), 4);
+            let expected_stats_span_count =
+                if StatsComputedBy::resolve(compute_on_extension, client_computed_stats)
+                    == StatsComputedBy::Extension
+                {
+                    4
+                } else {
+                    0
+                };
+            assert_eq!(
+                trace_spans(&stats).count(),
+                expected_stats_span_count,
+                "owner={owner}"
+            );
             assert!(trace_spans(&stats).all(|s| !s.metrics.contains_key("_dd.errors_sr")));
             let payload_info = payload_info.expect("expected Some payload");
             let backend_send_data = payload_info.builder.build();
@@ -2263,7 +2292,11 @@ mod tests {
                     trace_spans(payload.get_payloads())
                         .all(|s| !s.metrics.contains_key("_dd.errors_sr"))
                 );
-                assert_eq!(trace_spans(&stats).count(), 3);
+                assert_eq!(
+                    trace_spans(&stats).count(),
+                    0,
+                    "only extension-side stats read the snapshot"
+                );
             }
         }
     }
@@ -2495,7 +2528,7 @@ mod tests {
         // Ingress size smaller than any real enriched payload, as it always is in
         // production (raw msgpack < enriched protobuf).
         let ingress_size = 1;
-        let (payload_info, processed_payloads) = processor.process_traces(
+        let (payload_info, _) = processor.process_traces(
             config,
             tags_provider,
             header_tags,
@@ -2505,19 +2538,19 @@ mod tests {
         );
 
         let info = payload_info.expect("expected Some payload");
-
-        // Nothing is filtered here, so the returned payloads are exactly what gets sent.
-        let TracerPayloadCollection::V07(ref payloads) = processed_payloads else {
+        let body_size = info.size;
+        let send_data = info.builder.build();
+        let TracerPayloadCollection::V07(payloads) = send_data.get_payloads() else {
             panic!("expected V07");
         };
         let enriched_size: usize = payloads.iter().map(prost::Message::encoded_len).sum();
 
         assert_eq!(
-            info.size, enriched_size,
+            body_size, enriched_size,
             "body_size must equal the protobuf encoded_len of the sent payload"
         );
         assert!(
-            info.size > ingress_size,
+            body_size > ingress_size,
             "enrichment inflates the payload, so body_size must exceed the ingress size"
         );
     }
