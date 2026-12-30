@@ -37,6 +37,10 @@ pub async fn get_delegated_api_key(
 
     let proof = generate_auth_proof(aws_credentials, &aws_config.region, &config.dd_org_uuid)?;
 
+    // An empty site is invalid here (see `get_config`); do not fall back to another region.
+    if config.site.is_empty() {
+        return Err("invalid site, can't request a delegated API key".into());
+    }
     let url = get_api_endpoint(&config.site);
     debug!("Requesting delegated API key from: {}", url);
 

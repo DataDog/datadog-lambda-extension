@@ -62,7 +62,12 @@ impl Passthrough {
         Self {
             api_key_factory,
             client,
-            flag_config_base_url: format!("https://{FLAG_CONFIG_SUBDOMAIN}.{}", config.site),
+            // `get_config` leaves an invalid site empty: forward nothing.
+            flag_config_base_url: if config.site.is_empty() {
+                String::new()
+            } else {
+                format!("https://{FLAG_CONFIG_SUBDOMAIN}.{}", config.site)
+            },
             // `DD_ENV` wins over an `env` tag in `DD_TAGS`, like in the tracers.
             env: config
                 .env
@@ -84,6 +89,9 @@ async fn flag_config(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
+    if passthrough.flag_config_base_url.is_empty() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let deadline = Instant::now() + passthrough.timeout;
     // Resolve the key in its own task: if the tracer disconnects, this handler
     // is dropped, and a key load cancelled midway would leave every other

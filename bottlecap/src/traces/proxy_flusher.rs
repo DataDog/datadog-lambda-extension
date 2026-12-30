@@ -1,5 +1,6 @@
 use dogstatsd::api_key::ApiKeyFactory;
 use reqwest::header::HeaderValue;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{error::Error, sync::Arc};
 use thiserror::Error as ThisError;
 use tokio::{sync::Mutex, task::JoinSet};
@@ -27,6 +28,7 @@ pub struct Flusher {
     config: Arc<config::Config>,
     api_key_factory: Arc<ApiKeyFactory>,
     additional_tags_header: Option<HeaderValue>,
+    invalid_api_key_logged: AtomicBool,
 }
 
 impl Flusher {
@@ -51,6 +53,7 @@ impl Flusher {
             config,
             api_key_factory,
             additional_tags_header,
+            invalid_api_key_logged: AtomicBool::new(false),
         }
     }
 
@@ -72,9 +75,11 @@ impl Flusher {
             return (!requests.is_empty()).then_some(requests);
         };
         let Ok(mut api_key_header) = HeaderValue::from_str(&api_key) else {
-            error!(
-                "PROXY_FLUSHER | The API key is not a valid header value, dropping data and skipping flush."
-            );
+            if !self.invalid_api_key_logged.swap(true, Ordering::Relaxed) {
+                error!(
+                    "PROXY_FLUSHER | The API key is not a valid header value, dropping data and skipping flush."
+                );
+            }
             return None;
         };
         api_key_header.set_sensitive(true);
@@ -175,5 +180,62 @@ impl Flusher {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use dogstatsd::api_key::ApiKeyFactory;
+    use tokio::sync::Mutex;
+
+    use crate::config::Config;
+    use crate::tags::provider::Provider;
+    use crate::traces::proxy_aggregator::{Aggregator, ProxyRequest};
+    use crate::traces::proxy_flusher::Flusher;
+
+    fn flusher(api_key: &str) -> Flusher {
+        let config = Arc::new(Config::default());
+        let tags_provider = Arc::new(Provider::new(
+            Arc::clone(&config),
+            "lambda".to_string(),
+            &HashMap::new(),
+        ));
+        Flusher::new(
+            Arc::new(ApiKeyFactory::new(api_key)),
+            Arc::new(Mutex::new(Aggregator::default())),
+            tags_provider,
+            config,
+            reqwest::Client::new(),
+        )
+    }
+
+    #[test]
+    fn create_request_replaces_caller_api_key() {
+        let mut caller_headers = reqwest::header::HeaderMap::new();
+        caller_headers.insert("DD-API-KEY", "caller-key".parse().expect("header"));
+        let request = flusher("unused")
+            .create_request(
+                &ProxyRequest {
+                    headers: caller_headers,
+                    body: bytes::Bytes::new(),
+                    target_url: "https://intake.example.com/v1".to_string(),
+                },
+                &"extension-key".parse().expect("header"),
+            )
+            .build()
+            .expect("request");
+        let keys: Vec<_> = request.headers().get_all("DD-API-KEY").iter().collect();
+        assert_eq!(keys, ["extension-key"]);
+    }
+
+    #[tokio::test]
+    async fn flush_skips_invalid_api_key_and_logs_once() {
+        let flusher = flusher("api-key\r\n");
+        assert!(flusher.flush(None).await.is_none());
+        assert!(flusher.invalid_api_key_logged.load(Ordering::Relaxed));
     }
 }

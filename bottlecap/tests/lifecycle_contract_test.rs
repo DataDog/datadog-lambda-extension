@@ -212,6 +212,78 @@ async fn express_event_without_redrive_count_returns_trace_context() {
     s.shutdown_cleanly(&mut bc).await;
 }
 
+/// A Step Functions "Lambda Root" payload carries `x-datadog-tags` as is. A `_dd.p.tid` that is
+/// not 1 to 16 hex chars must not reach the response headers or crash the listener.
+async fn assert_malformed_tid_is_dropped(tid: &str) {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().spawn();
+    let deadline = s
+        .invoke("req-tid", INVOKE_DEADLINE, 1, bc.startup_deadline())
+        .await
+        .unwrap_or_else(|| panic!("no /next poll. {}", bc.log_tail(40)));
+    deliver_start(&s.api, "req-tid", true).await.unwrap();
+
+    let context = serde_json::json!({
+        "Execution": {
+            "Id": "arn:aws:states:us-east-1:123456789012:execution:ExampleStateMachine:aa6c9316-713a-41d4-9c30-61131716744f"
+        },
+        "State": {
+            "Name": "InvokeLambda",
+            "EnteredTime": "2024-07-30T20:46:20.824Z",
+            "RetryCount": 0
+        },
+        "StateMachine": {
+            "Id": "arn:aws:states:us-east-1:123456789012:stateMachine:ExampleStateMachine"
+        },
+        "x-datadog-trace-id": "5821803790426892636",
+        "x-datadog-tags": format!("_dd.p.dm=-0,_dd.p.tid={tid}"),
+        "serverless-version": "v1"
+    });
+    let response = tracer_call(
+        "start-invocation",
+        "req-tid",
+        &[("x-datadog-tracing-enabled", "false")],
+        &serde_json::json!({"_datadog": context}),
+        deadline,
+    )
+    .await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-datadog-trace-id"),
+        Some(&reqwest::header::HeaderValue::from_static(
+            "5821803790426892636"
+        )),
+        "the trace context was not returned to the tracer. {}",
+        bc.log_tail(40)
+    );
+    assert_eq!(
+        response.headers().get("x-datadog-tags"),
+        None,
+        "the malformed _dd.p.tid was returned to the tracer"
+    );
+
+    deliver_runtime_done(&s.api, "req-tid", true).await.unwrap();
+    assert!(
+        s.api.wait_for_next_calls(2, deadline).await,
+        "no second /next within the invocation deadline. {}",
+        bc.log_tail(40)
+    );
+    s.shutdown_cleanly(&mut bc).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn tid_with_newline_is_dropped_from_trace_context() {
+    assert_malformed_tid_is_dropped("672a7cb1\n0000000").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn tid_that_is_not_hex_is_dropped_from_trace_context() {
+    assert_malformed_tid_is_dropped("672a7cb1zz000000").await;
+}
+
 /// Invocations before the RSS baseline. In Linux runs of this test, RSS levels off by invocation 500.
 const MEMORY_WARMUP: usize = 500;
 /// Invocations measured after the baseline.
