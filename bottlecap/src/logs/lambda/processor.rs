@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::mpsc::Sender;
 
+use regex::Regex;
 use tracing::{debug, error};
 
 use crate::LAMBDA_RUNTIME_SLUG;
@@ -79,10 +80,13 @@ const OOM_ERRORS: [&str; 7] = [
     "OutOfMemoryException",                      // .NET
 ];
 
+/// Matches any of `OOM_ERRORS` in one pass over the line, instead of one search per marker.
+static OOM_ERRORS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&OOM_ERRORS.map(regex::escape).join("|")).expect("failed to create regex")
+});
+
 fn is_oom_error(error_msg: &str) -> bool {
-    OOM_ERRORS
-        .iter()
-        .any(|&oom_str| error_msg.contains(oom_str))
+    OOM_ERRORS_RE.is_match(error_msg)
 }
 
 /// Returns `true` for START, END, and REPORT platform logs.
@@ -186,7 +190,13 @@ impl LambdaProcessor {
 
     #[allow(clippy::too_many_lines)]
     async fn get_message(&mut self, event: TelemetryEvent) -> Result<Message, Box<dyn Error>> {
-        let copy = event.clone();
+        // The platform arms forward the whole event to the event bus. Function and extension
+        // logs, almost every event, never do, so they are not copied.
+        let copy = (!matches!(
+            event.record,
+            TelemetryRecord::Function(_) | TelemetryRecord::Extension(_)
+        ))
+        .then(|| event.clone());
         match event.record {
             TelemetryRecord::Function(v) => {
                 let (request_id, message, durable_ctx) = match v {
@@ -279,7 +289,9 @@ impl LambdaProcessor {
                 runtime_version_arn,
                 .. // TODO: check if we could do something with this metrics: `initialization_type` and `phase`
             } => {
-                if let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await {
+                if let Some(copy) = copy
+                    && let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await
+                {
                     error!("Failed to send PlatformInitStart to the main event bus: {}", e);
                 }
 
@@ -312,7 +324,9 @@ impl LambdaProcessor {
                 request_id,
                 version,
             } => {
-                if let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await {
+                if let Some(copy) = copy
+                    && let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await
+                {
                     error!("Failed to send PlatformStart to the main event bus: {}", e);
                 }
                 // Set request_id for unprocessed and future logs
@@ -328,7 +342,9 @@ impl LambdaProcessor {
                 ))
             },
             TelemetryRecord::PlatformRuntimeDone { request_id, status, metrics, error_type, .. } => {  // TODO: check what to do with rest of the fields
-                if let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await {
+                if let Some(copy) = copy
+                    && let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await
+                {
                     error!("Failed to send PlatformRuntimeDone to the main event bus: {}", e);
                 }
 
@@ -359,7 +375,9 @@ impl LambdaProcessor {
                 ))
             },
             TelemetryRecord::PlatformReport { request_id, metrics, status, error_type, .. } => {
-                if let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await {
+                if let Some(copy) = copy
+                    && let Err(e) = self.event_bus.send(Event::Telemetry(copy)).await
+                {
                     error!("Failed to send PlatformReport to the main event bus: {}", e);
                 }
                 match metrics {
@@ -489,7 +507,7 @@ impl LambdaProcessor {
     fn get_intake_log(&mut self, mut lambda_message: Message) -> Result<IntakeLog, Box<dyn Error>> {
         // Assign request_id from message or context if available
         lambda_message.lambda.request_id = match lambda_message.lambda.request_id {
-            Some(request_id) => Some(request_id.clone()),
+            Some(request_id) => Some(request_id),
             None => {
                 // If there is no request_id available in the current invocation context,
                 // then set to None, same goes if we are in a Managed Instance – as concurrent
@@ -502,16 +520,20 @@ impl LambdaProcessor {
             }
         };
 
-        // Check if message is a JSON object that might have tags to extract
-        let parsed_json =
-            serde_json::from_str::<serde_json::Value>(lambda_message.message.as_str());
+        // Check if message is a JSON object that might have tags to extract. Only a message
+        // starting with `{` can be one, so plain text lines skip the parse.
+        let parsed_json = if lambda_message.message.trim_ascii_start().starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(lambda_message.message.as_str()).ok()
+        } else {
+            None
+        };
 
-        let log = if let Ok(serde_json::Value::Object(mut json_obj)) = parsed_json {
+        let log = if let Some(serde_json::Value::Object(mut json_obj)) = parsed_json {
             let mut tags = self.tags.clone();
             let final_message = Self::extract_tags_and_get_message(
                 &mut json_obj,
                 &mut tags,
-                lambda_message.message.clone(),
+                std::mem::take(&mut lambda_message.message),
             );
 
             // Extract log level from JSON (AWS JSON log format / Powertools).
@@ -521,10 +543,7 @@ impl LambdaProcessor {
                 .or_else(|| json_obj.get("status"))
                 .and_then(|v| v.as_str())
                 .and_then(map_log_level_to_status)
-                .map_or(
-                    lambda_message.status.clone(),
-                    std::string::ToString::to_string,
-                );
+                .map_or(lambda_message.status, std::string::ToString::to_string);
 
             IntakeLog {
                 hostname: self.function_arn.clone(),
@@ -2184,6 +2203,19 @@ mod tests {
             result.lambda.request_id,
             Some("test-request-789".to_string())
         );
+    }
+
+    #[test]
+    fn test_is_oom_error() {
+        for marker in OOM_ERRORS {
+            assert!(
+                is_oom_error(&format!("2026-12-21 ERROR {marker} at line 3")),
+                "{marker}"
+            );
+        }
+        assert!(!is_oom_error("java.lang.OutOfMemory"));
+        assert!(!is_oom_error("runtime: out of memory"));
+        assert!(!is_oom_error("START RequestId: 1 Version: $LATEST"));
     }
 
     #[test]
