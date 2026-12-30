@@ -39,11 +39,8 @@ impl<B> TeeBodyWithCompletion<B> {
         tokio::spawn(async move {
             let mut sender_guard = sender.lock().await;
             if let Some(sender) = sender_guard.take() {
-                let collected_data = {
-                    let buffer_guard = buffer.lock().await;
-                    let data = buffer_guard.clone();
-                    Bytes::from(data)
-                };
+                // The sender is taken once, so nothing reads the buffer after this.
+                let collected_data = Bytes::from(std::mem::take(&mut *buffer.lock().await));
 
                 if sender.send(collected_data).is_err() {
                     error!(
@@ -78,13 +75,10 @@ where
         match inner.poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    let buffer = self.buffer.clone();
-                    let data_bytes = data.as_ref().to_vec();
-
                     // Use try_lock here since we're in a sync context and don't want to block
                     // If it fails, we'll just skip this chunk of data rather than blocking
-                    if let Ok(mut buf) = buffer.try_lock() {
-                        buf.extend_from_slice(&data_bytes);
+                    if let Ok(mut buf) = self.buffer.try_lock() {
+                        buf.extend_from_slice(data.as_ref());
                     }
                 }
 
@@ -115,5 +109,27 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::Frame;
+    use http_body_util::{BodyExt, StreamBody};
+
+    #[tokio::test]
+    async fn test_forwards_every_frame_and_hands_on_the_whole_body() {
+        let frames: Vec<Result<Frame<Bytes>, std::convert::Infallible>> = vec![
+            Ok(Frame::data(Bytes::from_static(b"hello "))),
+            Ok(Frame::data(Bytes::from_static(b"world"))),
+        ];
+        let (tee, collected) =
+            TeeBodyWithCompletion::new(StreamBody::new(futures::stream::iter(frames)));
+
+        let forwarded = tee.collect().await.expect("failed to read body").to_bytes();
+
+        assert_eq!(forwarded, Bytes::from_static(b"hello world"));
+        assert_eq!(collected.await.expect("no completion"), forwarded);
     }
 }
