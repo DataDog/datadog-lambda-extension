@@ -92,6 +92,33 @@ async fn invoke_then_shutdown_exits_cleanly() {
     );
 }
 
+/// Lambda can answer the first `/next` with SHUTDOWN, before any INVOKE, for
+/// example when the environment is recycled before it serves a request. The
+/// extension must exit by the SHUTDOWN deadline instead of waiting for a
+/// `platform.runtimeDone` that never comes.
+async fn assert_shutdown_at_first_next_exits(flush_strategy: &str) {
+    let s = Scenario::start(FaultMode::Ok).await;
+    let mut bc = s.bottlecap().flush_strategy(flush_strategy).spawn();
+    assert!(
+        s.api.wait_for_next_calls(1, bc.startup_deadline()).await,
+        "no /next poll. {}",
+        bc.log_tail(40)
+    );
+    s.shutdown_cleanly(&mut bc).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn shutdown_at_first_next_exits_cleanly() {
+    assert_shutdown_at_first_next_exits("end").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(bottlecap_ports)]
+async fn shutdown_at_first_next_exits_cleanly_default_flush_strategy() {
+    assert_shutdown_at_first_next_exits("default").await;
+}
+
 /// Lambda starts the runtime, and the tracer's first `/info` call, once every
 /// extension has registered, not at the extension's first `/next`. The fake
 /// probes the trace agent port while it handles register, so the trace agent
@@ -116,11 +143,7 @@ async fn assert_trace_agent_listens_before_register(managed_instance: bool) {
         "the trace agent was not listening on 8126 when the extension registered. {}",
         bc.log_tail(40)
     );
-    // Only the startup order matters here. The process is killed rather than
-    // shut down because the On-Demand loop does not yet act on a SHUTDOWN that
-    // answers the first `/next`.
-    bc.assert_no_panic();
-    bc.kill();
+    s.shutdown_cleanly(&mut bc).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
