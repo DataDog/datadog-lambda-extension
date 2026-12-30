@@ -14,14 +14,40 @@ use std::sync::Arc;
 use std::{collections::HashMap, error::Error, fs::File, io::BufReader};
 use tracing::{debug, error, warn};
 
+/// Connect timeout for the clients that send to Datadog. Without one, an
+/// unreachable intake holds each try for the whole request timeout.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[must_use]
 pub fn get_client(config: &Arc<config::Config>) -> reqwest::Client {
     build_client(config, true).unwrap_or_else(|e| {
         error!(
             "HTTP | Unable to build HTTP client: {e:?}, falling back to a default client without the configured proxy, TLS and timeout settings"
         );
-        //TODO this fallback doesn't respect the flush timeout
-        reqwest::Client::new()
+        fallback_client(config)
+    })
+}
+
+/// A client without the proxy and TLS settings, with the same timeouts.
+fn fallback_client(config: &config::Config) -> reqwest::Client {
+    let timeout = Duration::from_secs(config.flush_timeout);
+    let built = create_reqwest_client_builder().and_then(|builder| {
+        Ok(builder
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()?)
+    });
+    built.unwrap_or_else(|e| {
+        error!("Unable to build the fallback HTTP client: {e}, using reqwest's default TLS");
+        // The same TLS setup as `reqwest::Client::new()`, which this used before,
+        // plus the timeouts. `Client::default()` fails in the same way, so it is
+        // only the last resort.
+        #[allow(clippy::disallowed_methods)]
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_default()
     })
 }
 
@@ -37,6 +63,8 @@ pub fn get_client_without_redirects(config: &Arc<config::Config>) -> Option<reqw
             );
             Ok::<_, Box<dyn Error>>(
                 create_reqwest_client_builder()?
+                    .timeout(Duration::from_secs(config.flush_timeout))
+                    .connect_timeout(CONNECT_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
                     .build()?,
             )
@@ -88,6 +116,7 @@ fn build_client(
     let mut client = create_reqwest_client_builder_with_tls(&tls_options)
         .map_err(|e| e as Box<dyn Error>)?
         .timeout(Duration::from_secs(config.flush_timeout))
+        .connect_timeout(CONNECT_TIMEOUT)
         // Disable connection pooling to avoid stale connections after Lambda freeze/resume.
         // The execution environment can be frozen for seconds to minutes between invocations;
         // pooled connections become stale during this time and fail on reuse, surfacing as

@@ -67,7 +67,7 @@ impl Flusher {
             _ => self.aggregator.lock().await.get_batch(),
         };
 
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!("PROXY_FLUSHER | Failed to resolve API key, skipping flush and retrying later.");
             return (!requests.is_empty()).then_some(requests);
         };

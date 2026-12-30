@@ -85,7 +85,7 @@ impl TraceFlusher {
     /// If `failed_traces` is provided, it will attempt to send those instead of fetching new traces.
     /// Returns any traces that failed to send and should be retried.
     pub async fn flush(&self, failed_traces: Option<Vec<SendData>>) -> Option<Vec<SendData>> {
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!(
                 "TRACES | Failed to resolve API key, dropping aggregated data and skipping flushing."
             );

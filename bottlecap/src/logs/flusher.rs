@@ -58,7 +58,7 @@ impl Flusher {
 
     /// Returns the batches that failed to send and should be retried.
     pub async fn flush(&self, batches: Option<Arc<Vec<Bytes>>>) -> Vec<Bytes> {
-        let Some(api_key) = self.api_key_factory.get_api_key().await else {
+        let Some(api_key) = crate::flushing::get_api_key(&self.api_key_factory).await else {
             error!("LOGS | Skipping flushing: Failed to resolve API key, will retry later");
             return batches
                 .map(|b| {
