@@ -851,6 +851,18 @@ mod tests {
         }
     }
 
+    async fn assert_no_entry(handle: &AggregatorHandle, metric_id: &str, timestamp: i64) {
+        let ts = (timestamp / 10) * 10;
+        assert!(
+            handle
+                .get_entry_by_id(metric_id.into(), None, ts)
+                .await
+                .unwrap()
+                .is_none(),
+            "{metric_id} should not be emitted"
+        );
+    }
+
     #[tokio::test]
     async fn test_set_durable_function_tag() {
         let (metrics_aggr, my_config) = setup();
@@ -1455,13 +1467,7 @@ mod tests {
         );
 
         // No metrics should be created
-        assert!(
-            metrics_aggr
-                .get_entry_by_id(constants::CPU_MAX_UTILIZATION_METRIC.into(), None, now)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_no_entry(&metrics_aggr, constants::CPU_MAX_UTILIZATION_METRIC, now).await;
     }
 
     #[tokio::test]
@@ -1502,13 +1508,7 @@ mod tests {
         );
 
         // No metrics should be created
-        assert!(
-            metrics_aggr
-                .get_entry_by_id(constants::CPU_MAX_UTILIZATION_METRIC.into(), None, now)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_no_entry(&metrics_aggr, constants::CPU_MAX_UTILIZATION_METRIC, now).await;
     }
 
     #[tokio::test]
@@ -1753,17 +1753,12 @@ mod tests {
         );
 
         // Only the core count should be created
-        assert!(
-            metrics_aggr
-                .get_entry_by_id(
-                    constants::CPU_TOTAL_UTILIZATION_PCT_METRIC.into(),
-                    None,
-                    now
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_no_entry(
+            &metrics_aggr,
+            constants::CPU_TOTAL_UTILIZATION_PCT_METRIC,
+            now,
+        )
+        .await;
         assert_sketch(&metrics_aggr, constants::NUM_CORES_METRIC, 2.0, now).await;
     }
 
