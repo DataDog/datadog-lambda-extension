@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use tracing::debug;
 use tracing::error;
 
-// Minimum elapsed CPU time per core for a utilization reading: 10 ticks at the default USER_HZ of 100
-const MIN_CPU_UTILIZATION_WINDOW_MS: f64 = 100.0;
+// Minimum elapsed CPU time per core for a utilization reading: 5 ticks at the default USER_HZ of 100
+const MIN_CPU_UTILIZATION_WINDOW_MS: f64 = 50.0;
 
 pub struct Lambda {
     pub aggr_handle: AggregatorHandle,
